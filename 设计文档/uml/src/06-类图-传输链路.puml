@@ -1,0 +1,76 @@
+@startuml
+!pragma layout elk
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "PingFang SC"
+skinparam shadowing false
+skinparam dpi 120
+skinparam classAttributeIconSize 0
+skinparam classBorderColor #333333
+skinparam classBackgroundColor #FFFFFF
+skinparam classArrowColor #333333
+skinparam packageBorderColor #333333
+skinparam packageBackgroundColor #FFFFFF
+skinparam noteBackgroundColor #FFFFFF
+skinparam noteBorderColor #999999
+
+title 类图：传输链路
+
+hide circle
+
+package "应用服务" as SVC {
+  class TransferService {
+    + send(sopInstanceUid, configId) : TransferAttempt
+    + retry(attemptId) : TransferAttempt
+    - negotiate(config) : PresentationContext[]
+  }
+  class AuditService {
+    + log(actionType, objectRef, result) : void
+  }
+}
+
+package "DICOM 网络" as NET {
+  interface DicomScu <<interface>> {
+    + associate(config) : Association
+    + cEcho() : Status
+    + cStore(datasetPath, sopClass, ts) : Status
+  }
+  class PynetdicomScu
+}
+
+package "数据访问" as DAO {
+  class TransferConfigRepository {
+    + getEnabled() : TransferConfig
+    + save(config) : void
+  }
+  class TransferAttemptRepository {
+    + create(attempt) : void
+    + update(attempt) : void
+    + findByImage(sopInstanceUid) : TransferAttempt[]
+  }
+  class ImageRepository {
+    + findBySopUid(sopInstanceUid) : ImageInstance
+  }
+}
+
+package "领域模型" as DOM {
+  class TransferConfig
+  class TransferAttempt
+}
+
+TransferService --> DicomScu
+TransferService --> TransferConfigRepository
+TransferService --> TransferAttemptRepository
+TransferService --> ImageRepository
+TransferService --> AuditService
+
+PynetdicomScu ..|> DicomScu
+TransferConfigRepository ..> TransferConfig : 读写
+TransferAttemptRepository ..> TransferAttempt : 读写
+
+note right of DicomScu
+  Presentation Context 协商失败或
+  状态非成功时返回错误，
+  由 TransferService 记录并允许重试。
+end note
+
+@enduml

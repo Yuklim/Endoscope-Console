@@ -1,0 +1,65 @@
+@startuml
+!pragma layout smetana
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "PingFang SC"
+skinparam shadowing false
+skinparam dpi 120
+skinparam sequenceArrowColor #333333
+skinparam sequenceLifeLineBorderColor #999999
+skinparam sequenceGroupBorderColor #666666
+skinparam sequenceGroupBackgroundColor #F7F7F7
+skinparam noteBackgroundColor #FFFFFF
+skinparam noteBorderColor #999999
+
+title 时序图：静态图像采集与本地保存
+
+autonumber
+
+actor 技师 as Tech
+participant "采集界面" as UI
+participant "CaptureService" as CS
+participant "DeviceAdapter" as Dev
+participant "ImageProcessor" as IP
+participant "DicomEncoder" as Enc
+participant "LocalStorage" as FS
+participant "ImageRepository" as Repo
+participant "AuditService" as Audit
+
+Tech -> UI : 确认采集上下文后点击“拍照”
+UI -> CS : capture(context, brightness, contrast)
+CS -> Dev : grabFrame()
+Dev --> CS : frame 或 error
+
+alt 无有效帧或设备断开
+  CS --> UI : 采集失败(原因)
+  UI --> Tech : 提示失败，不生成图像记录
+else 取得有效帧
+  CS -> IP : apply(frame, brightness, contrast)
+  IP --> CS : processedFrame
+  CS --> UI : 待确认图像
+  UI --> Tech : 展示待确认图像与当前参数
+  Tech -> UI : 确认或放弃
+
+  alt 技师确认
+    UI -> CS : confirm(processedFrame)
+    CS -> Enc : encode(processedFrame, patient, exam)
+    Enc --> CS : dataset + SOP/Study/Series UID
+    CS -> FS : writeAtomic(dataset)
+    FS --> CS : filePath
+    CS -> Repo : save(ImageInstance)
+    CS -> Audit : log(IMAGE_SAVED, sopInstanceUid)
+    CS --> UI : 保存成功
+    UI --> Tech : 显示已保存
+  else 技师放弃
+    CS -> Audit : log(IMAGE_DISCARDED, context)
+    CS --> UI : 已放弃
+    UI --> Tech : 提示已放弃
+  end
+end
+
+note right of Enc
+  编码前校验患者/检查上下文；
+  元数据缺失或归属不一致则拒绝生成。
+end note
+
+@enduml

@@ -1,0 +1,43 @@
+@startuml
+!pragma layout elk
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "PingFang SC"
+skinparam shadowing false
+skinparam dpi 120
+skinparam usecaseBorderColor #333333
+skinparam usecaseBackgroundColor #FFFFFF
+skinparam actorBorderColor #333333
+skinparam actorBackgroundColor #FFFFFF
+skinparam rectangleBorderColor #333333
+skinparam rectangleBackgroundColor #FFFFFF
+skinparam arrowColor #333333
+
+title 用例图：设备连接与图像采集
+
+top to bottom direction
+actor "操作技师" as Tech
+
+rectangle "内窥镜采集 Console" {
+  usecase "发现并连接设备" as UC1
+  usecase "实时预览" as UC2
+  usecase "调整亮度 / 对比度" as UC3
+  usecase "采集静态图像" as UC4
+  usecase "确认或放弃图像" as UC5
+}
+
+Tech --> UC1
+Tech --> UC2
+Tech --> UC3
+Tech --> UC4
+Tech --> UC5
+
+UC2 ..> UC1 : <<include>>
+UC4 ..> UC2 : <<include>>
+UC3 ..> UC2 : <<extend>>
+
+note bottom of UC1
+  设备按名称 + VID/PID 识别，
+  不写死采集索引。
+end note
+
+@enduml

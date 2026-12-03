@@ -1,0 +1,112 @@
+@startuml
+!pragma layout elk
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "PingFang SC"
+skinparam shadowing false
+skinparam dpi 120
+skinparam classAttributeIconSize 0
+skinparam classBorderColor #333333
+skinparam classBackgroundColor #FFFFFF
+skinparam classArrowColor #333333
+skinparam packageBorderColor #333333
+skinparam packageBackgroundColor #FFFFFF
+skinparam noteBackgroundColor #FFFFFF
+skinparam noteBorderColor #999999
+
+title 类图：领域模型
+
+hide circle
+
+package "领域模型" as DOM {
+  class Patient <<实体>> {
+    - patientId : String
+    - name : String
+    - sex : String
+    - birthDate : Date
+    - createdAt : DateTime
+    + validate() : boolean
+  }
+
+  class Exam <<实体>> {
+    - examId : String
+    - patientId : String
+    - examTime : DateTime
+    - examType : String
+    - bodyPart : String
+    - operatorName : String
+    - studyInstanceUid : String
+    + validate() : boolean
+  }
+
+  class ImageInstance <<实体>> {
+    - sopInstanceUid : String
+    - seriesInstanceUid : String
+    - examId : String
+    - filePath : String
+    - brightness : int
+    - contrast : int
+    - capturedAt : DateTime
+    - status : ImageStatus
+  }
+
+  class TransferConfig <<值对象>> {
+    - configId : String
+    - host : String
+    - port : int
+    - callingAeTitle : String
+    - calledAeTitle : String
+    - enabled : boolean
+    + validate() : boolean
+  }
+
+  class TransferAttempt <<实体>> {
+    - attemptId : String
+    - sopInstanceUid : String
+    - configId : String
+    - startedAt : DateTime
+    - finishedAt : DateTime
+    - result : TransferResult
+    - statusCode : String
+    - errorMessage : String
+  }
+
+  class AuditLog <<实体>> {
+    - logId : String
+    - occurredAt : DateTime
+    - actionType : String
+    - objectRef : String
+    - result : String
+    - errorSummary : String
+  }
+}
+
+enum ImageStatus {
+  PENDING_CONFIRM
+  ENCODING
+  SAVED
+  SENDING
+  SENT
+  SEND_FAILED
+  DISCARDED
+}
+
+enum TransferResult {
+  SUCCESS
+  WARNING
+  FAILED
+  UNKNOWN
+}
+
+Patient "1" -- "0..*" Exam : 拥有
+Exam "1" -- "0..*" ImageInstance : 包含
+ImageInstance "1" -- "0..*" TransferAttempt : 产生
+TransferConfig "1" -- "0..*" TransferAttempt : 作为目标
+ImageInstance --> ImageStatus : 状态
+TransferAttempt --> TransferResult : 结果
+
+note right of AuditLog
+  objectRef 记录关联对象标识
+  （患者 / 检查 / 图像 / 配置）
+end note
+
+@enduml

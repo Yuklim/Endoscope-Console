@@ -1,0 +1,74 @@
+@startuml
+!pragma layout elk
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "PingFang SC"
+skinparam shadowing false
+skinparam dpi 120
+skinparam classAttributeIconSize 0
+skinparam classBorderColor #333333
+skinparam classBackgroundColor #FFFFFF
+skinparam classArrowColor #333333
+skinparam packageBorderColor #333333
+skinparam packageBackgroundColor #FFFFFF
+skinparam noteBackgroundColor #FFFFFF
+skinparam noteBorderColor #999999
+
+title 类图：采集链路
+
+hide circle
+
+package "应用服务" as SVC {
+  class CaptureService {
+    + capture(context, params) : Frame
+    + confirm(image) : ImageInstance
+    + discard(image) : void
+  }
+  class ImageProcessingService {
+    + apply(frame, brightness, contrast) : Frame
+    + reset() : void
+  }
+  class DicomEncoder {
+    + encode(frame, patient, exam) : Dataset
+  }
+  class LocalStorage {
+    + writeAtomic(dataset, patientId, examId) : String
+  }
+  class AuditService {
+    + log(actionType, objectRef, result) : void
+  }
+}
+
+package "设备适配" as DEV {
+  interface DeviceAdapter <<interface>> {
+    + enumerate() : DeviceInfo[]
+    + connect(deviceId) : void
+    + grabFrame() : Frame
+    + disconnect() : void
+  }
+  class UvcDeviceAdapter
+  class MockDeviceAdapter
+}
+
+package "数据访问" as DAO {
+  class ImageRepository {
+    + save(instance) : void
+    + findByExam(examId) : ImageInstance[]
+  }
+}
+
+CaptureService --> DeviceAdapter
+CaptureService --> ImageProcessingService
+CaptureService --> DicomEncoder
+CaptureService --> LocalStorage
+CaptureService --> ImageRepository
+CaptureService --> AuditService
+
+UvcDeviceAdapter ..|> DeviceAdapter
+MockDeviceAdapter ..|> DeviceAdapter
+
+note bottom of DeviceAdapter
+  真实设备与模拟设备共用同一接口；
+  设备按名称 + VID/PID 识别。
+end note
+
+@enduml

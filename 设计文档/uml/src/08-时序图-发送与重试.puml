@@ -1,0 +1,64 @@
+@startuml
+!pragma layout smetana
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "PingFang SC"
+skinparam shadowing false
+skinparam dpi 120
+skinparam sequenceArrowColor #333333
+skinparam sequenceLifeLineBorderColor #999999
+skinparam sequenceGroupBorderColor #666666
+skinparam sequenceGroupBackgroundColor #F7F7F7
+skinparam noteBackgroundColor #FFFFFF
+skinparam noteBorderColor #999999
+
+title 时序图：DICOM C-STORE 发送与失败重试
+
+autonumber
+
+actor 技师 as Tech
+participant "传输界面" as UI
+participant "TransferService" as TS
+participant "TransferRepository" as Repo
+participant "DicomScu" as SCU
+participant "B 组 PACS\n(SCP)" as PACS
+participant "AuditService" as Audit
+
+Tech -> UI : 选择已保存图像并点击“发送”
+UI -> TS : send(sopInstanceUid, configId)
+TS -> Repo : createAttempt(status = SENDING)
+TS -> SCU : associate(host, port, callingAE, calledAE)
+SCU -> PACS : A-ASSOCIATE-RQ
+PACS --> SCU : A-ASSOCIATE-AC / RJ
+
+alt Association 失败
+  SCU --> TS : 连接或协商错误
+  TS -> Repo : updateAttempt(FAILED, 原因)
+  TS -> Audit : log(SEND_FAILED, 连接阶段)
+  TS --> UI : 发送失败(连接阶段)
+  UI --> Tech : 显示失败原因，保留本地文件
+else Association 成功
+  TS -> SCU : cStore(datasetPath, sopClass, transferSyntax)
+  SCU -> PACS : C-STORE-RQ
+  PACS --> SCU : C-STORE-RSP(status)
+
+  alt status = 0x0000 或 0xB000
+    TS -> Repo : updateAttempt(SUCCESS / WARNING, status)
+    TS -> Audit : log(SEND_SUCCESS, status)
+    TS --> UI : 协议层发送成功
+    UI --> Tech : 显示成功\n(注明不代表医院已归档)
+  else 其他状态
+    TS -> Repo : updateAttempt(FAILED, status)
+    TS -> Audit : log(SEND_FAILED, status)
+    TS --> UI : 发送失败(状态码)
+    UI --> Tech : 显示失败原因，允许重试
+  end
+end
+
+Tech -> UI : 点击“重试”
+UI -> TS : send(sopInstanceUid, configId)
+note right of TS
+  重试新增一条 TransferAttempt；
+  不覆盖原记录，不修改原 DICOM 文件。
+end note
+
+@enduml

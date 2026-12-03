@@ -1,0 +1,39 @@
+@startuml
+!pragma layout elk
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "PingFang SC"
+skinparam shadowing false
+skinparam dpi 120
+skinparam usecaseBorderColor #333333
+skinparam usecaseBackgroundColor #FFFFFF
+skinparam actorBorderColor #333333
+skinparam actorBackgroundColor #FFFFFF
+skinparam rectangleBorderColor #333333
+skinparam rectangleBackgroundColor #FFFFFF
+skinparam arrowColor #333333
+
+title 用例图：患者与检查管理
+top to bottom direction
+
+actor "操作技师" as Tech
+
+rectangle "内窥镜采集 Console" {
+  usecase "管理患者资料\n(建档 / 查询 / 修正)" as UC1
+  usecase "创建检查" as UC2
+  usecase "查看患者检查记录" as UC3
+  usecase "确认采集上下文" as UC4
+}
+
+Tech --> UC1
+Tech --> UC2
+Tech --> UC3
+Tech --> UC4
+
+UC4 ..> UC3 : <<include>>
+
+note bottom of UC1
+  患者 ID 由系统自动生成，
+  姓名必填，性别与出生日期选填。
+end note
+
+@enduml

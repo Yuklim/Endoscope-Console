@@ -1,0 +1,45 @@
+@startuml
+!pragma layout elk
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "PingFang SC"
+skinparam shadowing false
+skinparam dpi 120
+skinparam usecaseBorderColor #333333
+skinparam usecaseBackgroundColor #FFFFFF
+skinparam actorBorderColor #333333
+skinparam actorBackgroundColor #FFFFFF
+skinparam rectangleBorderColor #333333
+skinparam rectangleBackgroundColor #FFFFFF
+skinparam arrowColor #333333
+
+title 用例图：DICOM 保存与传输
+top to bottom direction
+
+actor "操作技师" as Tech
+actor "B 组 PACS\n(DICOM SCP)" as PACS
+
+rectangle "内窥镜采集 Console" {
+  usecase "生成 DICOM 并本地保存" as UC1
+  usecase "查看检查图像" as UC2
+  usecase "配置接收端" as UC3
+  usecase "发送图像 (C-STORE)" as UC4
+  usecase "查看发送历史与重试" as UC5
+  usecase "查看操作日志" as UC6
+}
+
+Tech --> UC1
+Tech --> UC2
+Tech --> UC3
+Tech --> UC4
+Tech --> UC5
+Tech --> UC6
+
+UC4 --> PACS : C-STORE
+UC5 ..> UC4 : <<extend>>
+
+note bottom of UC4
+  「成功」仅表示协议层接受存储请求，
+  不代表医院业务系统已完成归档。
+end note
+
+@enduml

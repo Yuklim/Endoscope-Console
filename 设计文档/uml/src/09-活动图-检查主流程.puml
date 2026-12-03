@@ -1,0 +1,73 @@
+@startuml
+!pragma layout smetana
+skinparam backgroundColor #FFFFFF
+skinparam defaultFontName "PingFang SC"
+skinparam shadowing false
+skinparam dpi 120
+skinparam activityBorderColor #333333
+skinparam activityBackgroundColor #FFFFFF
+skinparam activityDiamondBackgroundColor #FFFFFF
+skinparam activityDiamondBorderColor #333333
+skinparam arrowColor #333333
+
+title 活动图：一次内窥镜检查的主流程
+
+start
+
+:启动系统;
+:创建或查询患者;
+:创建检查;
+:确认采集上下文;
+
+if (采集上下文有效?) then (是)
+  :发现并连接设备;
+
+  if (设备连接成功?) then (是)
+    :进入实时预览;
+    :按需调整亮度 / 对比度;
+    :拍照;
+
+    if (取得有效帧?) then (是)
+      :显示待确认图像;
+
+      if (技师确认?) then (确认)
+        :生成 DICOM\n(写入患者 / 检查 / UID);
+        :临时文件 + 原子改名保存;
+
+        if (保存成功?) then (是)
+          :加入检查图像列表;
+          :读取接收端配置;
+
+          if (接收端已配置且参数有效?) then (是)
+            :建立 Association;
+            :C-STORE 发送;
+
+            if (状态 0x0000 或 0xB000?) then (是)
+              :记录“协议层发送成功”;
+            else (否)
+              :记录失败状态与原因;
+              :保留本地文件，允许重试;
+            endif
+          else (否)
+            :提示先配置接收端\n不执行真实发送;
+          endif
+        else (否)
+          :报告保存失败\n不标记为成功;
+        endif
+      else (放弃)
+        :丢弃图像并记录“已放弃”;
+      endif
+    else (否)
+      :提示采集失败\n不生成图像记录;
+    endif
+  else (否)
+    :显示未连接原因与排查提示;
+  endif
+else (否)
+  :阻止采集\n提示选择或创建检查;
+endif
+
+:结束本次检查;
+stop
+
+@enduml
