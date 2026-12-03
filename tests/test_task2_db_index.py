@@ -1,0 +1,344 @@
+"""第二部分（成员 B）自动化测试：数据库索引查询、缩略图/标签读回、一致性体检、CSV 导出与主干装配。"""
+
+from __future__ import annotations
+
+import csv
+import os
+import tempfile
+import unittest
+from pathlib import Path
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from endoscope_console.app import configure_qt_plugin_path, create_app_context
+
+configure_qt_plugin_path()
+
+from PyQt5.QtCore import pyqtSignal
+from PyQt5.QtWidgets import QApplication, QWidget
+
+from endoscope_console.capture.device_adapter import MockDeviceAdapter
+from endoscope_console.config import PROTOCOL_SUCCESS_MESSAGE
+from endoscope_console.dicom.encoder import DicomEncoder
+from endoscope_console.models.domain import ImageInstance, TransferAttempt
+from endoscope_console.models.enums import ImageStatus, TransferResult
+from endoscope_console.ui.main_window import MainWindow
+
+
+class _DummyCaptureTab(QWidget):
+    image_saved = pyqtSignal(str)
+
+
+class _DummyTransferTab(QWidget):
+    transfer_completed = pyqtSignal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.refresh_calls = 0
+
+    def refresh_images(self) -> None:
+        self.refresh_calls += 1
+
+
+class Task2DbIndexTestCase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._app = QApplication.instance() or QApplication([])
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmpdir.name)
+        self.db_path = self.root / "db_index.db"
+        self.dicom_dir = self.root / "dicom"
+        self.ctx = create_app_context(
+            db_path=self.db_path,
+            dicom_dir=self.dicom_dir,
+            run_startup_consistency_check=False,
+        )
+        self.encoder = DicomEncoder()
+        self.adapter = MockDeviceAdapter(width=64, height=64)
+        self.adapter.connect()
+
+    def tearDown(self) -> None:
+        self.adapter.disconnect()
+        self.tmpdir.cleanup()
+
+    def _seed_sample_data(self) -> dict[str, object]:
+        """写入 2 名患者、2 次检查、3 张真实 DICOM 图像（分别处于 SAVED/SENT/SEND_FAILED）。"""
+        svc = self.ctx.patient_exam_service
+        p1 = svc.create_patient(name="陈测试", sex="M", birth_date="19860203")
+        p2 = svc.create_patient(name="林虚构", sex="F", birth_date="19940915")
+
+        e1 = svc.create_exam_and_activate(
+            patient_id=p1.patient_id,
+            exam_type="电子胃镜",
+            body_part="STOMACH",
+            operator_name="王技师",
+        )
+        e2 = svc.create_exam_and_activate(
+            patient_id=p2.patient_id,
+            exam_type="电子肠镜",
+            body_part="COLON",
+            operator_name="李技师",
+        )
+
+        # 图像 1：患者 1，已发送成功（sent=True）
+        enc1 = self.encoder.encode_and_save(
+            e1, self.adapter.read_frame(), storage=self.ctx.local_storage, instance_number=1
+        )
+        img1 = self.ctx.images.create(
+            ImageInstance(
+                sop_instance_uid=enc1.sop_instance_uid,
+                exam_id=e1.exam_id,
+                patient_id=p1.patient_id,
+                series_instance_uid=e1.series_instance_uid,
+                instance_number=1,
+                sop_class_uid=enc1.sop_class_uid,
+                transfer_syntax_uid=enc1.transfer_syntax_uid,
+                file_path=str(enc1.file_path),
+                captured_at="2026-12-01T09:10:00",
+                saved_at="2026-12-01T09:10:02",
+                status=ImageStatus.SENT,
+                sent=True,
+            )
+        )
+        a1 = self.ctx.transfer_attempts.create(
+            TransferAttempt(
+                sop_instance_uid=img1.sop_instance_uid,
+                target_host="127.0.0.1",
+                target_port=11112,
+                calling_ae_title="ENDO_SCU",
+                called_ae_title="PACS_B",
+                sop_class_uid=img1.sop_class_uid,
+                started_at="2026-12-01T09:11:00",
+            )
+        )
+        self.ctx.transfer_attempts.finish(
+            a1.attempt_id,
+            result=TransferResult.SUCCESS,
+            dicom_status="0x0000",
+            message=PROTOCOL_SUCCESS_MESSAGE,
+        )
+
+        # 图像 2：患者 1，发送失败（sent=False）
+        enc2 = self.encoder.encode_and_save(
+            e1, self.adapter.read_frame(), storage=self.ctx.local_storage, instance_number=2
+        )
+        img2 = self.ctx.images.create(
+            ImageInstance(
+                sop_instance_uid=enc2.sop_instance_uid,
+                exam_id=e1.exam_id,
+                patient_id=p1.patient_id,
+                series_instance_uid=e1.series_instance_uid,
+                instance_number=2,
+                sop_class_uid=enc2.sop_class_uid,
+                transfer_syntax_uid=enc2.transfer_syntax_uid,
+                file_path=str(enc2.file_path),
+                captured_at="2026-12-02T14:20:00",
+                saved_at="2026-12-02T14:20:02",
+                status=ImageStatus.SEND_FAILED,
+                sent=False,
+            )
+        )
+        a2 = self.ctx.transfer_attempts.create(
+            TransferAttempt(
+                sop_instance_uid=img2.sop_instance_uid,
+                target_host="127.0.0.1",
+                target_port=11112,
+                calling_ae_title="ENDO_SCU",
+                called_ae_title="PACS_B",
+                sop_class_uid=img2.sop_class_uid,
+                started_at="2026-12-02T14:21:00",
+            )
+        )
+        self.ctx.transfer_attempts.finish(
+            a2.attempt_id,
+            result=TransferResult.FAILED,
+            dicom_status="0x0110",
+            failure_stage="response",
+            message="对端处理失败",
+        )
+
+        # 图像 3：患者 2，仅本地保存未发送（sent=False）
+        enc3 = self.encoder.encode_and_save(
+            e2, self.adapter.read_frame(), storage=self.ctx.local_storage, instance_number=1
+        )
+        img3 = self.ctx.images.create(
+            ImageInstance(
+                sop_instance_uid=enc3.sop_instance_uid,
+                exam_id=e2.exam_id,
+                patient_id=p2.patient_id,
+                series_instance_uid=e2.series_instance_uid,
+                instance_number=1,
+                sop_class_uid=enc3.sop_class_uid,
+                transfer_syntax_uid=enc3.transfer_syntax_uid,
+                file_path=str(enc3.file_path),
+                brightness=15,
+                contrast=-10,
+                captured_at="2026-12-03T10:00:00",
+                saved_at="2026-12-03T10:00:02",
+                status=ImageStatus.SAVED,
+                sent=False,
+            )
+        )
+
+        return {"p1": p1, "p2": p2, "e1": e1, "e2": e2, "img1": img1, "img2": img2, "img3": img3}
+
+    def test_search_detail_consistency_and_csv_export(self) -> None:
+        data = self._seed_sample_data()
+        idx_svc = self.ctx.image_index_service
+        img1: ImageInstance = data["img1"]  # type: ignore[assignment]
+        img2: ImageInstance = data["img2"]  # type: ignore[assignment]
+        img3: ImageInstance = data["img3"]  # type: ignore[assignment]
+
+        # 统计摘要
+        stats = idx_svc.get_database_stats()
+        self.assertEqual(stats.total_patients, 2)
+        self.assertEqual(stats.total_exams, 2)
+        self.assertEqual(stats.total_images, 3)
+        self.assertEqual(stats.sent_images, 1)
+        self.assertEqual(stats.unsent_images, 2)
+        self.assertEqual(stats.failed_images, 1)
+
+        # 多条件筛选：患者名、状态、sent、日期范围、无结果
+        self.assertEqual(len(idx_svc.search_images(patient_keyword="陈测试")), 2)
+        self.assertEqual(len(idx_svc.search_images(status=ImageStatus.SEND_FAILED)), 1)
+        self.assertEqual(len(idx_svc.search_images(sent=False)), 2)
+        self.assertEqual(
+            len(idx_svc.search_images(date_from="2026-12-02", date_to="2026-12-03")), 2
+        )
+        self.assertEqual(idx_svc.search_images(patient_keyword="不存在的患者"), [])
+
+        # 单图详情 + DICOM 标签读回 + 缩略图解码
+        detail = idx_svc.get_image_detail(img1.sop_instance_uid)
+        self.assertIsNotNone(detail)
+        assert detail is not None
+        self.assertTrue(detail.file_readable)
+        self.assertEqual(detail.dicom_tags["PatientName"], "陈测试")
+        self.assertEqual(detail.dicom_tags["Modality"], "ES")
+        self.assertEqual(detail.dicom_tags["Resolution"], "64 x 64")
+        self.assertEqual(len(detail.transfer_attempts), 1)
+
+        thumb = idx_svc.load_dicom_rgb(img3.file_path)
+        self.assertIsNotNone(thumb)
+        assert thumb is not None
+        self.assertEqual((thumb.width, thumb.height), (64, 64))
+        self.assertEqual(len(thumb.rgb_bytes), 64 * 64 * 3)
+
+        # 一致性体检：删掉 img2 硬盘文件 + 放入一个孤儿 .dcm
+        img2_path = Path(img2.file_path)
+        backup_bytes = img2_path.read_bytes()
+        img2_path.unlink()
+
+        orphan_path = self.dicom_dir / "P000001" / "orphan" / "2.25.888888.dcm"
+        orphan_path.parent.mkdir(parents=True, exist_ok=True)
+        orphan_path.write_bytes(b"orphan-dcm")
+
+        report = idx_svc.run_consistency_check()
+        self.assertTrue(report.has_issues)
+        self.assertEqual(report.missing_uids, [img2.sop_instance_uid])
+        self.assertEqual(report.orphan_files, [orphan_path])
+        self.assertTrue(orphan_path.exists())  # 绝不静默删孤儿文件
+        self.assertEqual(
+            self.ctx.images.get(img2.sop_instance_uid).status, ImageStatus.FILE_MISSING
+        )
+
+        # 恢复文件后再体检：状态复原为 SAVED（因 sent=False）
+        img2_path.write_bytes(backup_bytes)
+        report2 = idx_svc.run_consistency_check()
+        self.assertEqual(report2.missing_uids, [])
+        self.assertEqual(report2.restored_uids, [img2.sop_instance_uid])
+        self.assertEqual(self.ctx.images.get(img2.sop_instance_uid).status, ImageStatus.SAVED)
+
+        # CSV 导出验证
+        csv_path = self.root / "exports" / "transfers.csv"
+        exported_count = idx_svc.export_transfer_records_csv(csv_path)
+        self.assertEqual(exported_count, 2)
+        with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(len(rows), 3)  # 表头 + 2 条记录
+        self.assertEqual(rows[0][1], "SOP Instance UID")
+        self.assertEqual(rows[1][14], "FAILED")
+        self.assertEqual(rows[2][14], "SUCCESS")
+
+        # 启动自动体检验证：删掉 img1 后重新初始化 AppContext 自动标 FILE_MISSING
+        Path(img1.file_path).unlink()
+        reopened = create_app_context(
+            db_path=self.db_path,
+            dicom_dir=self.dicom_dir,
+            run_startup_consistency_check=True,
+        )
+        self.assertEqual(
+            reopened.images.get(img1.sop_instance_uid).status, ImageStatus.FILE_MISSING
+        )
+
+    def test_ui_image_browser_panel_and_main_window_wiring(self) -> None:
+        data = self._seed_sample_data()
+        img2: ImageInstance = data["img2"]  # type: ignore[assignment]
+        e1 = data["e1"]
+
+        window = MainWindow(
+            self.ctx.patient_exam_service,
+            image_index_service=self.ctx.image_index_service,
+        )
+        try:
+            panel = window.image_browser_panel
+            self.assertIsNotNone(panel)
+            assert panel is not None
+
+            # 初始加载 3 条图像与统计文案
+            self.assertEqual(panel.image_table.rowCount(), 3)
+            self.assertTrue(panel.empty_state_label.isHidden())
+            self.assertIn("已存图像: 3", panel.stats_label.text())
+            self.assertGreater(panel.dicom_tag_table.rowCount(), 5)
+
+            # 按「发送失败」筛选 -> 只剩 1 条
+            fail_idx = panel.status_filter_combo.findData(ImageStatus.SEND_FAILED.value)
+            panel.status_filter_combo.setCurrentIndex(fail_idx)
+            self.assertEqual(panel.image_table.rowCount(), 1)
+            self.assertEqual(panel.attempt_table.rowCount(), 1)
+
+            # 无匹配筛选 -> 显示空状态提示且不报错
+            panel.patient_filter_input.setText("查无此人")
+            panel.search_btn.click()
+            self.assertEqual(panel.image_table.rowCount(), 0)
+            self.assertFalse(panel.empty_state_label.isHidden())
+            self.assertFalse(panel.locate_file_btn.isEnabled())
+
+            # 重置筛选 + 勾选「仅看当前检查」联动 ExamSession
+            panel.reset_filter_btn.click()
+            self.assertEqual(panel.image_table.rowCount(), 3)
+            self.ctx.session.set_active_exam(e1, auto_confirm=True)
+            panel.only_current_exam_cb.setChecked(True)
+            self.assertEqual(panel.image_table.rowCount(), 2)
+
+            # 手动删除 img2 并点击「文件一致性体检」-> 标红并提示异常
+            panel.reset_filter_btn.click()
+            Path(img2.file_path).unlink()
+            panel.check_consistency_btn.click()
+            self.assertIn("文件缺失 1 条", panel.feedback_label.text())
+            self.assertIn("文件缺失: 1", panel.stats_label.text())
+
+            # 导出 CSV 并核对操作日志表出现导出记录
+            out_csv = self.root / "ui_export.csv"
+            count = panel.export_csv_to(str(out_csv))
+            self.assertEqual(count, 2)
+            self.assertTrue(out_csv.is_file())
+            self.assertGreater(panel.audit_table.rowCount(), 0)
+
+            # 验证主干总装钩子：挂载成员 A / C Tab 后信号自动联动刷新
+            dummy_capture = _DummyCaptureTab()
+            dummy_transfer = _DummyTransferTab()
+            window.attach_capture_tab(dummy_capture)
+            window.attach_transfer_tab(dummy_transfer)
+
+            dummy_capture.image_saved.emit("2.25.dummy")
+            self.assertEqual(dummy_transfer.refresh_calls, 1)
+            dummy_transfer.transfer_completed.emit("2.25.dummy")
+            self.assertEqual(dummy_transfer.refresh_calls, 2)
+        finally:
+            window.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

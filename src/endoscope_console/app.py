@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from endoscope_console.config import DEFAULT_DB_PATH, DEFAULT_DICOM_DIR
+from endoscope_console.services.image_index_service import ImageIndexService
 from endoscope_console.services.patient_exam_service import PatientExamService
 from endoscope_console.state.session import ExamSession
 from endoscope_console.storage.database import Database
@@ -36,12 +37,14 @@ class AppContext:
     transfer_attempts: TransferAttemptRepository
     audits: AuditRepository
     patient_exam_service: PatientExamService
+    image_index_service: ImageIndexService
 
 
 def create_app_context(
     *,
     db_path: str | Path = DEFAULT_DB_PATH,
     dicom_dir: str | Path = DEFAULT_DICOM_DIR,
+    run_startup_consistency_check: bool = True,
 ) -> AppContext:
     db = Database(db_path)
     db.initialize()
@@ -61,6 +64,15 @@ def create_app_context(
         audits=audits,
         session=session,
     )
+    image_index_service = ImageIndexService(
+        images=images,
+        transfer_attempts=transfer_attempts,
+        audits=audits,
+        local_storage=local_storage,
+    )
+    if run_startup_consistency_check:
+        image_index_service.run_consistency_check(record_audit=False)
+
     return AppContext(
         db=db,
         local_storage=local_storage,
@@ -72,6 +84,7 @@ def create_app_context(
         transfer_attempts=transfer_attempts,
         audits=audits,
         patient_exam_service=patient_exam_service,
+        image_index_service=image_index_service,
     )
 
 
@@ -97,7 +110,10 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     ctx = create_app_context()
-    window = MainWindow(ctx.patient_exam_service)
+    window = MainWindow(
+        ctx.patient_exam_service,
+        image_index_service=ctx.image_index_service,
+    )
     window.show()
     return app.exec_()
 
