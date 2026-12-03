@@ -4,13 +4,15 @@
 
 > 边界声明：本项目为医学影像信息学课程教学原型，不宣称已取得医疗器械注册证，不作为临床诊断依据；演示数据必须为虚构资料。
 
+---
+
 ## 目录结构
 
 ```text
 Endoscope-Console/
-├── PRD-内窥镜采集Console.md          # 产品需求文档
+├── PRD-内窥镜采集Console.md          # 产品需求文档（P0/P1 范围与正反向验收）
 ├── 需求定义文档.md                    # 需求基线
-├── HD-WebCam-使用说明与设备信息.md     # 实测 USB 内窥镜设备说明
+├── HD-WebCam-使用说明与设备信息.md     # 实测 USB 内窥镜设备说明（392×392@30fps）
 ├── openspec/                         # OpenSpec 可测试规格
 ├── 设计文档/                          # UML 源码与导出图
 ├── docs/
@@ -36,55 +38,103 @@ Endoscope-Console/
     └── test_task1_patient_exam_ui.py # 任务一服务与 PyQt5 界面测试
 ```
 
-## 启动桌面程序（任务一已可用）
+---
+
+## 团队协作方式（给同学与 AI 编程 Agent 的开发指南）
+
+本项目由 **3 人并行开发**。任务一（患者与检查录入 + 内存 `EndoscopicExam`）以及公共数据/接口底座已经完成并合并至 `main`，后续三大模块按 **文件所有权隔离 + 独立分支 + PR 合入** 的方式推进。
+
+### 1. 开工前必读文档顺序（Agent 先读再写代码）
+
+1. `docs/团队分工与开发计划.md`：确认本人的角色（成员 A / B / C）、专属分支、专属文件和验收清单。
+2. `docs/接口与数据契约.md`：确认已冻结的 `EndoscopicExam`、SQLite 6 张表结构与 DICOM 标签映射。
+3. `PRD-内窥镜采集Console.md` 与 `openspec/changes/define-endoscope-acquisition-requirements/specs/`：核对正反向验收要求与文案红线。
+4. （仅成员 A 必读）`HD-WebCam-使用说明与设备信息.md`：必须按设备名 `HD WebCam` + VID `0x04F2` / PID `0xB6FF` 识别，固定 `392×392@30fps`，禁止写死索引 `0`。
+
+### 2. 三人分工与文件所有权边界
+
+| 角色 | 负责模块 | 专属分支 | 允许新建/修改的文件 | 禁止私自修改的文件 |
+|---|---|---|---|---|
+| **成员 A** | 1. 采集与标准 DICOM 编码 | `feat/capture-dicom` | `capture/uvc_adapter.py`<br>`services/capture_service.py`<br>`ui/capture_tab.py`<br>`tests/test_task2_capture_dicom.py`<br>（可兼容扩展 `dicom/encoder.py`） | `ui/main_window.py`、`app.py`、`storage/schema.sql`、`models/domain.py`、`dicom/contract.py` |
+| **成员 B（已认领）** | 2. 数据库索引查询 + 主干总装 | `feat/db-index-query` | `storage/repositories.py`（查询扩展）<br>`services/image_index_service.py`<br>`ui/image_browser_panel.py`<br>`ui/main_window.py`、`app.py`<br>`tests/test_task2_db_index.py` | `capture/uvc_adapter.py`、`transfer/scu.py` |
+| **成员 C** | 3. DICOM 图像传输 + B/C 组联调 | `feat/dicom-transfer` | `transfer/scu.py`、`transfer/worker.py`<br>`services/transfer_service.py`<br>`ui/transfer_tab.py`<br>`tools/mock_pacs_scp.py`<br>`docs/DICOM一致性声明.md`<br>`tests/test_task3_transfer.py` | `ui/main_window.py`、`app.py`、`storage/schema.sql`、`models/domain.py`、`dicom/contract.py` |
+
+### 3. 公共契约与装配接口红线（请务必遵守）
+
+- **冻结契约不私改**：`models/domain.py`、`models/enums.py`、`storage/schema.sql`、`state/session.py`、`dicom/contract.py` 是三方交接契约。如果确实需要新增字段，必须先在群里确认，由成员 B 在 `main` 单独合入后再同步拉取。
+- **独立 Tab 组件签名（成员 B 负责挂进 `main_window.py`）**：
+  - 成员 A：`CaptureTab(capture_service, session, parent=None)`，继承 `QWidget`，保存成功后发射 `image_saved = pyqtSignal(str)`（传递 `sop_instance_uid`）。
+  - 成员 C：`TransferTab(transfer_service, session, parent=None)`，继承 `QWidget`，发射 `transfer_completed = pyqtSignal(str)`，并提供 `refresh_images()` 方法。
+- **状态与文案红线**：
+  - 任务二采集前必须调用 `session.require_confirmed_exam()`，确认前不得落盘或写库；落盘必须走 `LocalStorage.write_atomic()`，入库初始 `sent = 0`。
+  - 任务三仅在对端返回 `0x0000` 或 `0xB000` 时调用 `ImageRepository.mark_sent()` 置 `sent = 1`，界面文案必须使用 `config.PROTOCOL_SUCCESS_MESSAGE`（「协议层发送成功，不代表医院业务系统已完成归档」）；失败/超时保持 `sent = 0` 且不删本地文件；重试只新增 `transfer_attempts` 记录。
+  - 网络发送必须放到 `QThread` 中，避免阻塞 PyQt5 主线程。
+- **跨平台与测试规范**：
+  - 所有新建 `.py` 文件顶部加上 `from __future__ import annotations`。
+  - 编写 PyQt5 无头测试时，先调用 `endoscope_console.app.configure_qt_plugin_path()` 再创建 `QApplication`（防止项目处于中文目录时 macOS Qt5 找不到插件），并使用 `QT_QPA_PLATFORM=offscreen`。
+  - 禁止提交 `.venv/`、`data/`、`*.db`、`*.dcm`、`.DS_Store`。
+
+### 4. Git 工作流
 
 ```bash
-.venv/bin/python run.py
+# 1. 拉取最新 main 并切到自己的功能分支
+git checkout main
+git pull origin main
+git checkout -b feat/capture-dicom   # 成员 C 用 feat/dicom-transfer
+
+# 2. 开发期间定期同步 main 更新
+git fetch origin
+git merge origin/main
+
+# 3. 提交 PR 前必须本地跑通全量测试
+QT_QPA_PLATFORM=offscreen PYTHONPATH=src .venv/bin/pytest -v
+git push -u origin feat/capture-dicom
 ```
 
-## 快速搭建环境
+### 5. 给另外两位同学的 Agent 开场提示词（可直接复制）
+
+- **成员 A（采集与 DICOM 编码）**：
+  > 请先阅读 `README.md`、`docs/团队分工与开发计划.md`、`docs/接口与数据契约.md` 和 `HD-WebCam-使用说明与设备信息.md`。我负责「成员 A：采集与标准 DICOM 编码」，请在分支 `feat/capture-dicom` 上开发，严格遵守文件所有权边界（不要修改 `main_window.py`、`app.py` 和冻结契约文件）。优先实现 `CaptureService`、`UvcDeviceAdapter`（兼容 `MockDeviceAdapter`）、`CaptureTab`（对外提供 `image_saved = pyqtSignal(str)`）以及 `tests/test_task2_capture_dicom.py`，完成后运行 `QT_QPA_PLATFORM=offscreen PYTHONPATH=src .venv/bin/pytest -v` 验收。
+- **成员 C（DICOM 图像传输）**：
+  > 请先阅读 `README.md`、`docs/团队分工与开发计划.md` 和 `docs/接口与数据契约.md`。我负责「成员 C：DICOM 图像传输与联调」，请在分支 `feat/dicom-transfer` 上开发，严格遵守文件所有权边界（不要修改 `main_window.py`、`app.py` 和冻结契约文件）。优先实现 `TransferService`、`TransferWorker (QThread)`、`TransferTab`（提供 `transfer_completed = pyqtSignal(str)` 和 `refresh_images()`）、`docs/DICOM一致性声明.md` 以及基于 `tools/mock_pacs_scp.py` 三种模式的 `tests/test_task3_transfer.py`，完成后运行 `QT_QPA_PLATFORM=offscreen PYTHONPATH=src .venv/bin/pytest -v` 验收。
+
+---
+
+## 快速搭建环境与启动
 
 建议使用 Python 3.11 独立虚拟环境：
 
 ```bash
-# macOS 如未安装 Python 3.11，可用 Homebrew 安装：brew install python@3.11
+# macOS 如未安装 Python 3.11，可执行：brew install python@3.11
 python3.11 -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-## 运行第 0 步契约测试
-
-未安装第三方依赖时也可使用系统自带 Python 运行基础契约与 SQLite 测试：
+### 启动桌面程序（任务一已可用）
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+.venv/bin/python run.py
 ```
 
-安装 `requirements.txt` 后，可使用 `pytest` 运行包含 `pydicom` / `pynetdicom` 的全量测试：
+### 运行全量测试
 
 ```bash
-PYTHONPATH=src pytest -v
+QT_QPA_PLATFORM=offscreen PYTHONPATH=src .venv/bin/pytest -v
 ```
 
-## 启动本地模拟 PACS（开发联调工具）
+### 启动本地模拟 PACS（开发联调工具）
 
 在 B 组 PACS 参数就绪前，可启动本地 Mock SCP 自测 C-ECHO / C-STORE：
 
 ```bash
 # 默认模式：同时支持 VL Endoscopic Image Storage 与 Secondary Capture
-PYTHONPATH=src python3 tools/mock_pacs_scp.py --host 127.0.0.1 --port 11112 --ae MOCK_PACS
+PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --host 127.0.0.1 --port 11112 --ae MOCK_PACS
 
 # 模拟仅支持 Secondary Capture（测试降级重编码）
-PYTHONPATH=src python3 tools/mock_pacs_scp.py --mode sc_only
+PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --mode sc_only
 
 # 模拟对端处理失败返回 0x0110（测试失败保留文件与重试）
-PYTHONPATH=src python3 tools/mock_pacs_scp.py --mode reject
+PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --mode reject
 ```
-
-## 三阶段任务接力说明
-
-1. **任务一（患者与检查录入）**：录入表单 → 调用 `PatientRepository` / `ExamRepository` → 构造 `EndoscopicExam` 写入 `ExamSession` 常驻内存。
-2. **任务二（采集与存图）**：从 `ExamSession.require_confirmed_exam()` 获取 `EndoscopicExam` → 采集帧并应用 `adjust_brightness_contrast` → 技师确认后由 `DicomEncoder` 编码、`LocalStorage` 原子落盘、`ImageRepository` 写入 SQLite（初始 `sent=0`）。
-3. **任务三（发送到 PACS）**：从 `ImageRepository` 读取检查图像列表 → 经 `PynetdicomScu` 逐张 C-STORE → 仅对端返回协议层成功（`0x0000` / `0xB000`）时将 `sent` 置为 `1`，同时在 `transfer_attempts` 追加尝试记录。
