@@ -14,7 +14,8 @@ Endoscope-Console/
 ├── openspec/                         # OpenSpec 可测试规格
 ├── 设计文档/                          # UML 源码与导出图
 ├── docs/
-│   └── 接口与数据契约.md              # 第 0 步冻结契约（EndoscopicExam / SQLite / DICOM）
+│   ├── 接口与数据契约.md              # 第 0 步冻结契约（EndoscopicExam / SQLite / DICOM）
+│   └── 团队分工与开发计划.md          # 三人小组分工、排期、验收标准与 Git 协作规范
 ├── src/
 │   └── endoscope_console/
 │       ├── config.py                 # 常量、路径、默认参数、ID/UID 生成规则
