@@ -26,6 +26,7 @@ from endoscope_console.ui.image_browser_panel import ImageBrowserPanel
 from endoscope_console.ui.patient_exam_tab import PatientExamTab
 from endoscope_console.ui.styles import (
     APP_STYLESHEET,
+    polish_combo_boxes,
     CONTEXT_BANNER_CONFIRMED,
     CONTEXT_BANNER_EMPTY,
     CONTEXT_BANNER_PENDING,
@@ -194,6 +195,7 @@ class MainWindow(QMainWindow):
 
         self._session.subscribe(self._on_session_changed)
         self._on_session_changed(self._session.current_exam)
+        polish_combo_boxes(self)
 
         # 启动自检发现问题时，在索引页提示，并在标签名上加标记，避免技师错过
         if (
@@ -224,6 +226,7 @@ class MainWindow(QMainWindow):
             self._retire_placeholder(self.capture_tab)
             self.capture_tab = capture_tab
             self.tabs.insertTab(idx, self.capture_tab, "任务二：采集与存图")
+            polish_combo_boxes(capture_tab)
         if hasattr(capture_tab, "image_saved"):
             capture_tab.image_saved.connect(self._on_external_data_changed)
 
@@ -235,6 +238,7 @@ class MainWindow(QMainWindow):
             self._retire_placeholder(self.transfer_tab)
             self.transfer_tab = transfer_tab
             self.tabs.insertTab(idx, self.transfer_tab, "任务三：发送到 PACS")
+            polish_combo_boxes(transfer_tab)
         if hasattr(transfer_tab, "transfer_completed"):
             transfer_tab.transfer_completed.connect(self._on_external_data_changed)
 

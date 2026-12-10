@@ -150,12 +150,12 @@ class ImageBrowserPanel(QWidget):
             self.status_filter_combo.addItem(label, value)
 
         self.date_from_input = QLineEdit()
-        self.date_from_input.setPlaceholderText("开始日期 YYYY-MM-DD")
-        self.date_from_input.setMaximumWidth(150)
+        self.date_from_input.setPlaceholderText("开始 YYYY-MM-DD")
+        self.date_from_input.setFixedWidth(165)
 
         self.date_to_input = QLineEdit()
-        self.date_to_input.setPlaceholderText("结束日期 YYYY-MM-DD")
-        self.date_to_input.setMaximumWidth(150)
+        self.date_to_input.setPlaceholderText("结束 YYYY-MM-DD")
+        self.date_to_input.setFixedWidth(165)
 
         self.search_btn = QPushButton("查询")
         self.search_btn.setProperty("role", "primary")

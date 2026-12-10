@@ -146,6 +146,8 @@ def main() -> int:
     from endoscope_console.ui.transfer_tab import TransferTab
 
     app = QApplication(sys.argv)
+    # 统一用 Fusion 外观：macOS 原生外观会忽略部分样式（下拉箭头、复选框），导致 Mac/Windows 显示不一致
+    app.setStyle("Fusion")
     ctx = create_app_context()
     window = MainWindow(
         ctx.patient_exam_service,
