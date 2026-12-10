@@ -33,6 +33,7 @@ Endoscope-Console/
 │       └── app.py                    # 应用组装与启动入口
 ├── run.py                            # 桌面端便捷启动脚本
 ├── start.command / start.bat         # 一键启动脚本（macOS / Windows），自动建环境、装依赖
+├── packaging/                        # Windows 绿色版打包配置、冒烟测试、使用说明
 ├── tools/
 │   └── mock_pacs_scp.py              # 本地模拟 PACS（DICOM SCP）
 └── tests/
@@ -108,6 +109,16 @@ git push -u origin feat/capture-dicom
 
 ## 快速搭建环境与启动
 
+### Windows 绿色版（不用装 Python）
+
+每次推送代码，GitHub Actions 会在 Windows 虚拟机上用 Python 3.11 打包（`.github/workflows/build-windows.yml`），并在中文路径下自动冒烟测试：主程序能启动；模拟 PACS 能完成 C-ECHO 和 C-STORE。
+
+- 下载：仓库的 Actions → 「Windows 打包」→ 某次运行 → 页面底部 Artifacts 里的 `EndoscopeConsole-windows-x64`；推送 `v` 开头的标签时也会发布到 Releases。
+- 使用：解压后双击 `EndoscopeConsole.exe`；`MockPACS.exe` 是本机模拟 PACS。数据在 exe 旁边的 `data/`。详见压缩包里的 `README.txt`（源文件 `packaging/README-windows.txt`）。
+- 打包配置：`packaging/endoscope_console.spec`（PyInstaller，两个程序共用一份依赖）；冒烟测试：`packaging/smoke_test.py`。
+- 打包后的程序出错时会弹窗，并在 exe 旁边写 `错误日志.txt`。
+- 只能在 Windows 上打 Windows 包。macOS 上打出来的包里 OpenCV 和 Python 的 OpenSSL 库重名冲突，不能用；Mac 请继续用下面的 `start.command`。
+
 ### 一键启动（推荐）
 
 | 系统 | 只启动程序 | 同时启动本机模拟 PACS（127.0.0.1:11112，Called AE = MOCK_PACS） |
@@ -115,7 +126,7 @@ git push -u origin feat/capture-dicom
 | macOS | 双击 `start.command` | 终端运行 `./start.command --pacs`（程序退出时模拟 PACS 一起关闭，日志在 `data/mock_pacs.log`） |
 | Windows | 双击 `start.bat` | 命令行运行 `start.bat --pacs`（模拟 PACS 在单独窗口运行，用完关掉该窗口） |
 
-脚本第一次运行会自动创建 `.venv` 并安装依赖；`requirements.txt` 有变化时会自动补装，其余时候直接启动。需要先装好 Python 3.11。
+脚本第一次运行会自动创建 `.venv` 并安装依赖；`requirements.txt` 有变化时会自动补装，其余时候直接启动。需要先装好 Python 3.11（支持 3.10～3.12；3.13 及以上装不上锁定版本的 numpy，3.9 及以下装不上 pynetdicom 2.1.1）。
 
 ### 手动搭建
 
