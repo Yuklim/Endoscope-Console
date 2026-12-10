@@ -14,6 +14,9 @@ OpenCV 时应改用 MockDeviceAdapter，或注入 fake 后端进行契约级单�
 
 from __future__ import annotations
 
+import re
+import sys
+
 from endoscope_console.capture.device_adapter import CapturedFrame, DeviceAdapter, DeviceInfo
 from endoscope_console.config import (
     DEFAULT_CAMERA_NAME,
@@ -64,6 +67,88 @@ def match_target_device(
     return None
 
 
+# ---------- macOS：按 OpenCV 的同一规则枚举摄像头名称 ----------
+#
+# OpenCV（4.x，cap_avfoundation_mac.mm）在 macOS 上取
+#   AVCaptureDevice.devicesWithMediaType(Video) + devicesWithMediaType(Muxed)
+# 再按 uniqueID 排序，排序后的下标就是 cv2.VideoCapture(index) 的 index。
+# 这里用 pyobjc 调用同一个 API、按同一规则排序，得到「名称 → OpenCV 下标」的准确对应。
+# 不能用 system_profiler：它会多列出 iPhone 连续互通相机等 OpenCV 看不到的设备，下标会错位。
+
+_MACOS_MODEL_ID_RE = re.compile(r"VendorID_(\d+)\s+ProductID_(\d+)")
+
+AUTH_AUTHORIZED = "authorized"
+AUTH_DENIED = "denied"
+AUTH_RESTRICTED = "restricted"
+AUTH_NOT_DETERMINED = "not_determined"
+_AUTH_BY_CODE = {0: AUTH_NOT_DETERMINED, 1: AUTH_RESTRICTED, 2: AUTH_DENIED, 3: AUTH_AUTHORIZED}
+
+
+def _load_avfoundation():
+    """返回 pyobjc 的 AVFoundation 模块；非 macOS 或未安装 pyobjc 时返回 None。"""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import AVFoundation  # type: ignore[import-not-found]
+    except ImportError:
+        return None
+    return AVFoundation
+
+
+def parse_macos_vid_pid(model_id: str) -> tuple[int | None, int | None]:
+    """从 macOS 的 modelID（如 ``UVC Camera VendorID_1266 ProductID_46655``）解析 VID/PID。"""
+    match = _MACOS_MODEL_ID_RE.search(model_id or "")
+    if not match:
+        return None, None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _macos_devices_in_opencv_order(av) -> list:
+    devices = list(av.AVCaptureDevice.devicesWithMediaType_(av.AVMediaTypeVideo) or [])
+    devices += list(av.AVCaptureDevice.devicesWithMediaType_(av.AVMediaTypeMuxed) or [])
+    devices.sort(key=lambda d: str(d.uniqueID()))
+    return devices
+
+
+def enumerate_macos_cameras(av=None) -> list[DeviceInfo] | None:
+    """按 OpenCV 的下标顺序列出摄像头（带真实名称与 VID/PID）；无法使用 AVFoundation 时返回 None。"""
+    av = av if av is not None else _load_avfoundation()
+    if av is None:
+        return None
+    result: list[DeviceInfo] = []
+    for index, dev in enumerate(_macos_devices_in_opencv_order(av)):
+        vid, pid = parse_macos_vid_pid(str(dev.modelID() or ""))
+        result.append(DeviceInfo(name=str(dev.localizedName()), device_index=index, vid=vid, pid=pid))
+    return result
+
+
+def macos_camera_authorization(av=None) -> str | None:
+    """macOS 摄像头隐私权限状态；无法查询时返回 None。"""
+    av = av if av is not None else _load_avfoundation()
+    if av is None:
+        return None
+    code = int(av.AVCaptureDevice.authorizationStatusForMediaType_(av.AVMediaTypeVideo))
+    return _AUTH_BY_CODE.get(code, AUTH_NOT_DETERMINED)
+
+
+def request_macos_camera_access(av=None) -> None:
+    """触发系统的摄像头授权弹窗（结果异步返回，技师点「允许」后需重新连接）。"""
+    av = av if av is not None else _load_avfoundation()
+    if av is not None:
+        av.AVCaptureDevice.requestAccessForMediaType_completionHandler_(av.AVMediaTypeVideo, lambda granted: None)
+
+
+def macos_device_in_use(device_index: int, av=None) -> bool:
+    """该下标的摄像头是否正被其他程序（FaceTime、Photo Booth、会议软件等）占用。"""
+    av = av if av is not None else _load_avfoundation()
+    if av is None:
+        return False
+    devices = _macos_devices_in_opencv_order(av)
+    if not 0 <= device_index < len(devices):
+        return False
+    return bool(devices[device_index].isInUseByAnotherApplication())
+
+
 class UvcDeviceAdapter(DeviceAdapter):
     """通过 OpenCV VideoCapture 访问真实 UVC 内窥镜摄像头。
 
@@ -80,6 +165,7 @@ class UvcDeviceAdapter(DeviceAdapter):
         backend: int | None = None,
         device_enumerator=None,
         capture_factory=None,
+        avfoundation=None,
     ) -> None:
         self._width = width
         self._height = height
@@ -87,6 +173,10 @@ class UvcDeviceAdapter(DeviceAdapter):
         self._backend = backend
         self._device_enumerator = device_enumerator
         self._capture_factory = capture_factory
+        # 可注入假的 AVFoundation 模块做单测；None 表示运行时自动加载（仅 macOS）
+        self._av = avfoundation
+        # 枚举结果是否带真实设备名；只有名称不可靠（按下标探测）时才允许"唯一设备即目标"的兜底
+        self._names_reliable = device_enumerator is not None
         self._state = DeviceState.DISCONNECTED
         self._capture = None
         self._current_device: DeviceInfo | None = None
@@ -121,7 +211,19 @@ class UvcDeviceAdapter(DeviceAdapter):
             ) from exc
         return devices
 
+    def _avfoundation(self):
+        return self._av if self._av is not None else _load_avfoundation()
+
     def _default_enumerate(self) -> list[DeviceInfo]:
+        """macOS 上按 OpenCV 的顺序取真实设备名；其他平台按索引探测。"""
+        mac_devices = enumerate_macos_cameras(self._avfoundation())
+        if mac_devices is not None:
+            self._names_reliable = True
+            return mac_devices
+        self._names_reliable = False
+        return self._probe_indices()
+
+    def _probe_indices(self) -> list[DeviceInfo]:
         """兜底枚举：按索引探测可打开的摄像头。
 
         跨平台 OpenCV 不提供设备名，故默认枚举只能给出索引；真正的按名匹配依赖平台
@@ -152,26 +254,34 @@ class UvcDeviceAdapter(DeviceAdapter):
         return devices
 
     def _open_capture(self, cv2, device_index: int):
-        if self._backend is None:
+        backend = self._backend
+        if backend is None and sys.platform == "darwin":
+            # 名称→下标的对应关系是按 AVFoundation 后端的排序规则算的，必须用同一个后端打开
+            backend = cv2.CAP_AVFOUNDATION
+        if backend is None:
             return cv2.VideoCapture(device_index)
-        return cv2.VideoCapture(device_index, self._backend)
+        return cv2.VideoCapture(device_index, backend)
 
     def connect(self, device: DeviceInfo | None = None) -> DeviceInfo:
         """发现并连接目标设备，进入 PREVIEWING；失败时抛出带原因的 UvcDeviceError。"""
         self._state = DeviceState.CONNECTING
         try:
+            if self._capture_factory is None:
+                self._check_macos_permission()
             if device is None:
                 devices = self.discover_devices()
                 device = match_target_device(devices)
-                if device is None and len(devices) == 1:
+                if device is None and len(devices) == 1 and not self._names_reliable:
+                    # 拿不到设备名时只能假定唯一的摄像头就是内窥镜；拿得到名字时绝不拿别的摄像头顶替
                     device = devices[0]
-            if device is None:
-                self._state = DeviceState.ERROR
-                raise UvcDeviceError(
-                    UvcDeviceError.REASON_NOT_FOUND,
-                    f"未发现内窥镜设备（{DEFAULT_CAMERA_NAME}）。"
-                    "请确认设备已连接，或显式指定目标 DeviceInfo。",
-                )
+                if device is None:
+                    self._state = DeviceState.ERROR
+                    found = "、".join(d.name for d in devices) or "无"
+                    raise UvcDeviceError(
+                        UvcDeviceError.REASON_NOT_FOUND,
+                        f"未发现内窥镜设备（{DEFAULT_CAMERA_NAME}）。当前检测到的摄像头：{found}。"
+                        "请检查 USB 连接后重新连接。",
+                    )
             if getattr(device, "is_mock", False):
                 self._state = DeviceState.ERROR
                 raise UvcDeviceError(
@@ -193,6 +303,13 @@ class UvcDeviceAdapter(DeviceAdapter):
                 )
             if not capture.isOpened():
                 self._state = DeviceState.ERROR
+                if self._capture_factory is None and macos_device_in_use(
+                    device.device_index, self._avfoundation()
+                ):
+                    raise UvcDeviceError(
+                        UvcDeviceError.REASON_BUSY,
+                        f"{device.name} 正被其他程序占用（如 FaceTime、Photo Booth、会议软件），请关闭后重新连接",
+                    )
                 raise UvcDeviceError(
                     UvcDeviceError.REASON_BUSY,
                     "设备被占用或无法打开：请检查系统摄像头权限与是否被其他程序占用",
@@ -210,6 +327,24 @@ class UvcDeviceAdapter(DeviceAdapter):
             raise UvcDeviceError(
                 UvcDeviceError.REASON_INIT, f"连接设备失败：{exc}"
             ) from exc
+
+    def _check_macos_permission(self) -> None:
+        """macOS 摄像头隐私权限：未授权时给出明确原因，而不是笼统的"无法打开"。"""
+        status = macos_camera_authorization(self._avfoundation())
+        if status in (None, AUTH_AUTHORIZED):
+            return
+        self._state = DeviceState.ERROR
+        if status == AUTH_NOT_DETERMINED:
+            request_macos_camera_access(self._avfoundation())
+            raise UvcDeviceError(
+                UvcDeviceError.REASON_PERMISSION,
+                "已向系统申请摄像头权限：请在弹出的对话框中点「允许」，然后再点一次「连接设备」",
+            )
+        raise UvcDeviceError(
+            UvcDeviceError.REASON_PERMISSION,
+            "macOS 未允许本程序使用摄像头：请到「系统设置 → 隐私与安全性 → 摄像头」中，"
+            "打开运行本程序的终端（如 终端 / iTerm / VS Code）的开关，然后退出并重新启动程序",
+        )
 
     def _apply_video_mode(self, capture) -> None:
         """固定请求已验证模式 392x392@30fps（不默认 1280x720）。"""

@@ -23,3 +23,6 @@ mock_pacs_received/
 
 # Packaged archives
 设计文档/uml.zip
+camera_check_output/
+fallback_sc/
+raw_cache/

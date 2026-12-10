@@ -123,6 +123,15 @@ pip install -r requirements.txt
 .venv/bin/python run.py
 ```
 
+### 接真实内窥镜前先自检
+
+```bash
+PYTHONPATH=src .venv/bin/python tools/camera_check.py            # 列出摄像头、核对 VID/PID、测帧率并保存快照
+PYTHONPATH=src .venv/bin/python tools/camera_check.py --unplug-test  # 拔线检测耗时
+```
+
+完整的真机测试步骤与记录表见 `docs/真机测试清单.md`。
+
 ### 运行全量测试
 
 ```bash
