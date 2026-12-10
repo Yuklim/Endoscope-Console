@@ -1,9 +1,9 @@
-"""真实 UVC 内窥镜设备适配器（OpenCV 后端，PRD FR-04 / FR-05）。
+"""真实 UVC 内窥镜设备适配器（OpenCV 后端；macOS 上改用 AVFoundation 取帧，PRD FR-04 / FR-05）。
 
 与 :class:`MockDeviceAdapter` 遵守同一 :class:`DeviceAdapter` 接口，供
 CaptureService / CaptureTab 无差别替换。关键约束（见 HD-WebCam 设备说明）：
 
-- 按设备名称 ``HD WebCam``（结合 VID ``0x04F2`` / PID ``0xB6FF``）动态匹配，
+- 按设备名称 ``HD WebCam``（结合 VID ``0x04F2`` / PID ``0xB63F``）动态匹配，
   绝不把固定索引 ``0`` 当作设备身份；
 - 固定采用已验证模式 ``392x392 @ 30fps``（不默认请求 1280x720）；
 - 明确区分失败原因：未发现设备 / 系统权限未授予 / 被其他程序占用 / 初始化失败。
@@ -256,6 +256,13 @@ class UvcDeviceAdapter(DeviceAdapter):
     def _open_capture(self, cv2, device_index: int):
         backend = self._backend
         if backend is None and sys.platform == "darwin":
+            av = self._avfoundation()
+            if av is not None:
+                # OpenCV 的 AVFoundation 后端固定设 PresetMedium，只支持 392x392 的内窥镜会被系统拒绝，
+                # 打不开；macOS 上改用自带的 AVFoundation 取帧（下标规则相同），详见 macos_capture.py
+                from endoscope_console.capture.macos_capture import AVFoundationCapture
+
+                return AVFoundationCapture(device_index, av)
             # 名称→下标的对应关系是按 AVFoundation 后端的排序规则算的，必须用同一个后端打开
             backend = cv2.CAP_AVFOUNDATION
         if backend is None:
@@ -310,9 +317,11 @@ class UvcDeviceAdapter(DeviceAdapter):
                         UvcDeviceError.REASON_BUSY,
                         f"{device.name} 正被其他程序占用（如 FaceTime、Photo Booth、会议软件），请关闭后重新连接",
                     )
+                detail = getattr(capture, "open_error", None)
                 raise UvcDeviceError(
                     UvcDeviceError.REASON_BUSY,
-                    "设备被占用或无法打开：请检查系统摄像头权限与是否被其他程序占用",
+                    f"设备无法打开：{detail}" if detail
+                    else "设备被占用或无法打开：请检查系统摄像头权限与是否被其他程序占用",
                 )
 
             self._apply_video_mode(capture)

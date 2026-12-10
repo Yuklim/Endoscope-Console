@@ -54,7 +54,7 @@ Endoscope-Console/
 1. `docs/团队分工与开发计划.md`：确认本人的角色（成员 A / B / C）、专属分支、专属文件和验收清单。
 2. `docs/接口与数据契约.md`：确认已冻结的 `EndoscopicExam`、SQLite 6 张表结构与 DICOM 标签映射。
 3. `PRD-内窥镜采集Console.md` 与 `openspec/changes/define-endoscope-acquisition-requirements/specs/`：核对正反向验收要求与文案红线。
-4. （仅成员 A 必读）`HD-WebCam-使用说明与设备信息.md`：必须按设备名 `HD WebCam` + VID `0x04F2` / PID `0xB6FF` 识别，固定 `392×392@30fps`，禁止写死索引 `0`。
+4. （仅成员 A 必读）`HD-WebCam-使用说明与设备信息.md`：必须按设备名 `HD WebCam` + VID `0x04F2` / PID `0xB63F` 识别，固定 `392×392@30fps`，禁止写死索引 `0`。
 
 ### 2. 三人分工与文件所有权边界
 
