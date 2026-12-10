@@ -205,12 +205,23 @@ class MainWindow(QMainWindow):
             idx = self.tabs.indexOf(self.image_browser_panel)
             self.tabs.setTabText(idx, "数据库与影像索引 ⚠")
 
+    def _retire_placeholder(self, placeholder: QWidget) -> None:
+        """删除被替换的占位页前，先取消它对当前检查的监听。
+
+        否则占位页的控件销毁后，下一次创建/确认检查时会回调到已删除的 QLabel 而报错，
+        排在它后面的监听者（顶部上下文栏、采集页）也收不到通知。
+        """
+        refresh = getattr(placeholder, "refresh_state", None)
+        if callable(refresh):
+            self._session.unsubscribe(refresh)
+        placeholder.deleteLater()
+
     def attach_capture_tab(self, capture_tab: QWidget) -> None:
         """总装入口：成员 A 的 CaptureTab 合入后，一行替换占位页并联动索引刷新。"""
         idx = self.tabs.indexOf(self.capture_tab)
         if idx >= 0:
             self.tabs.removeTab(idx)
-            self.capture_tab.deleteLater()
+            self._retire_placeholder(self.capture_tab)
             self.capture_tab = capture_tab
             self.tabs.insertTab(idx, self.capture_tab, "任务二：采集与存图")
         if hasattr(capture_tab, "image_saved"):
@@ -221,7 +232,7 @@ class MainWindow(QMainWindow):
         idx = self.tabs.indexOf(self.transfer_tab)
         if idx >= 0:
             self.tabs.removeTab(idx)
-            self.transfer_tab.deleteLater()
+            self._retire_placeholder(self.transfer_tab)
             self.transfer_tab = transfer_tab
             self.tabs.insertTab(idx, self.transfer_tab, "任务三：发送到 PACS")
         if hasattr(transfer_tab, "transfer_completed"):

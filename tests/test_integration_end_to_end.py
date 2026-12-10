@@ -19,6 +19,7 @@ from endoscope_console.app import configure_qt_plugin_path, create_app_context
 configure_qt_plugin_path()
 
 import pydicom
+from PyQt5.QtCore import QEvent
 from PyQt5.QtWidgets import QApplication
 
 from endoscope_console.dicom.contract import SECONDARY_CAPTURE_IMAGE_STORAGE
@@ -173,6 +174,24 @@ class EndToEndIntegrationTestCase(unittest.TestCase):
         self.assertTrue(self.window.close())
         self.assertFalse(worker.isRunning())
         self.assertIsNone(self.capture_tab._adapter)
+
+    def test_session_changes_after_placeholders_are_really_deleted(self) -> None:
+        # 真实运行时，被替换掉的占位页会在事件循环里真正销毁；之后再改当前检查不能报错，
+        # 顶部上下文栏和采集页都要收到通知（真机测试时发现：确认上下文报 QLabel has been deleted）
+        QApplication.sendPostedEvents(None, QEvent.DeferredDelete)
+        svc = self.ctx.patient_exam_service
+        patient = svc.create_patient(name="占位页回归", sex="F", birth_date="20010101")
+        svc.create_exam_and_activate(patient_id=patient.patient_id, exam_type="电子胃镜", body_part="STOMACH")
+        self.assertIn("尚未确认", self.window.top_context_bar.text())
+        svc.confirm_current_context()
+        self.assertIn("已锁定归属", self.window.top_context_bar.text())
+
+        tab = self.capture_tab
+        tab.device_combo.setCurrentIndex(tab.device_combo.findData("mock"))
+        tab.connect_btn.click()
+        tab._stop_worker()
+        tab._on_frame_ready(tab._adapter.read_frame())
+        self.assertTrue(tab.capture_btn.isEnabled())
 
 
 if __name__ == "__main__":
