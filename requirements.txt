@@ -1,4 +1,4 @@
-# 内窥镜采集 Console 依赖清单（目标环境：Python 3.11，兼容 3.9+）
+# 内窥镜采集 Console 依赖清单（目标环境：Python 3.11；支持 3.10～3.12：pynetdicom 2.1.1 需要 ≥3.10，numpy 1.26.4 最高到 3.12）
 PyQt5==5.15.11
 opencv-python==4.10.0.84
 numpy==1.26.4

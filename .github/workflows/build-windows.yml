@@ -1,0 +1,93 @@
+# Windows 绿色版打包：在 GitHub 的 Windows 虚拟机上用 Python 3.11 + PyInstaller 打包，
+# 冒烟测试通过后上传 zip（Actions 运行页面底部的 Artifacts 里下载）。
+# 推送 v 开头的标签（如 v0.1-test）时，额外发布到 Releases，给一个固定下载链接。
+name: Windows 打包
+
+on:
+  push:
+    branches: [main, "feat/**"]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTHON_VERSION: "3.11"
+  PYINSTALLER_VERSION: "6.22.3"
+
+jobs:
+  test:
+    name: 自动测试（Windows）
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: 安装依赖
+        run: python -m pip install -r requirements.txt
+      - name: 运行测试
+        env:
+          QT_QPA_PLATFORM: offscreen
+          PYTHONPATH: src
+          PYTHONUTF8: "1"
+        run: python -m pytest -v
+
+  build:
+    name: 打包并冒烟测试
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+      - name: 安装依赖和 PyInstaller
+        run: python -m pip install -r requirements.txt "pyinstaller==${{ env.PYINSTALLER_VERSION }}"
+      - name: 打包
+        run: python -m PyInstaller --noconfirm --clean packaging/endoscope_console.spec
+      - name: 放入使用说明
+        run: Copy-Item packaging/README-windows.txt dist/EndoscopeConsole/README.txt
+      - name: 冒烟测试（中文路径下启动主程序；模拟 PACS 收发 C-ECHO / C-STORE）
+        env:
+          PYTHONUTF8: "1"
+        run: python packaging/smoke_test.py dist/EndoscopeConsole
+      - name: 压缩
+        id: zip
+        run: |
+          $name = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "${{ github.sha }}".Substring(0, 7) }
+          $zip = "EndoscopeConsole-windows-x64-$name.zip"
+          Compress-Archive -Path dist/EndoscopeConsole -DestinationPath $zip
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+      - uses: actions/upload-artifact@v7
+        with:
+          name: EndoscopeConsole-windows-x64
+          path: ${{ steps.zip.outputs.zip }}
+          retention-days: 30
+
+  release:
+    name: 发布到 Releases
+    if: github.ref_type == 'tag'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: EndoscopeConsole-windows-x64
+      - name: 创建 Release（测试版）
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${{ github.ref_name }}" EndoscopeConsole-windows-x64-*.zip \
+            --repo "${{ github.repository }}" --prerelease --title "${{ github.ref_name }}（Windows 绿色版）" \
+            --notes "解压后双击 EndoscopeConsole.exe，不需要安装 Python。使用说明见压缩包里的 README.txt。"
