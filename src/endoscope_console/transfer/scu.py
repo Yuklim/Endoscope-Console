@@ -14,6 +14,7 @@ from endoscope_console.dicom.contract import (
 )
 from endoscope_console.models.domain import TransferConfig
 from endoscope_console.models.enums import TransferResult
+from endoscope_console.transfer.comm_log import CommOperation, DicomCommLog, status_label
 
 
 @dataclass(frozen=True)
@@ -41,6 +42,45 @@ class TransferOutcome:
         return self.result in (TransferResult.SUCCESS, TransferResult.WARNING)
 
 
+class _AssociationProbe:
+    """记下关联是否连上 TCP、被拒时对端给的原因，用来给出具体的失败提示。"""
+
+    def __init__(self) -> None:
+        self.connected = False
+        self.reject_reason = ""
+
+    def handlers(self) -> list:
+        from pynetdicom import evt
+
+        def on_open(_event) -> None:
+            self.connected = True
+
+        def on_acse(event) -> None:
+            primitive = getattr(event, "primitive", None)
+            if type(primitive).__name__ == "A_ASSOCIATE" and getattr(primitive, "result", None) not in (None, 0):
+                self.reject_reason = str(getattr(primitive, "reason_str", "") or primitive.result)
+
+        return [(evt.EVT_CONN_OPEN, on_open), (evt.EVT_ACSE_RECV, on_acse)]
+
+    def failure(self, config: TransferConfig) -> tuple[str, str]:
+        """返回 (失败阶段, 提示)。"""
+        if not self.connected:
+            return (
+                "connect",
+                f"无法连接到 {config.host}:{config.port}：对端程序未运行、主机或端口填错，或被防火墙拦截",
+            )
+        if self.reject_reason:
+            return (
+                "association",
+                f"对端拒绝建立关联（{self.reject_reason}）：请核对 Called AE Title（{config.called_ae_title}），"
+                f"并确认本机 AE（{config.calling_ae_title}）和 IP 已在对端登记",
+            )
+        return (
+            "association",
+            f"与 {config.target_summary} 建立 Association 失败（请检查主机、端口与 AE Title）",
+        )
+
+
 class DicomScu(ABC):
     """DICOM 网络发送抽象接口（便于单测 mock 与后续替换实现）。"""
 
@@ -62,12 +102,62 @@ class DicomScu(ABC):
 
 
 class PynetdicomScu(DicomScu):
-    """基于 pynetdicom 的标准 DICOM Storage / Verification SCU 实现。"""
+    """基于 pynetdicom 的标准 DICOM Storage / Verification SCU 实现。
+
+    传入 ``comm_log`` 时，每次 C-ECHO / C-STORE 的关联建立、上下文协商、请求与响应、
+    状态码和耗时都会逐行写入 DICOM 通信日志，供联调与故障排查。
+    """
+
+    # 类级默认值：子类（如测试替身）不调用 __init__ 时也能正常工作，只是不记通信日志
+    _comm_log: DicomCommLog | None = None
+
+    def __init__(self, comm_log: DicomCommLog | None = None) -> None:
+        self._comm_log = comm_log
+
+    def _begin(self, operation: str, config: TransferConfig, **details: str) -> CommOperation | None:
+        if self._comm_log is None:
+            return None
+        return self._comm_log.start_operation(
+            operation,
+            calling_ae=config.calling_ae_title,
+            called_ae=config.called_ae_title,
+            host=config.host,
+            port=config.port,
+            **details,
+        )
+
+    @staticmethod
+    def _finish(op: CommOperation | None, *, result: str, status: str, stage: str, detail: str) -> None:
+        if op is None:
+            return
+        label = status
+        if status.startswith("0x"):
+            try:
+                label = status_label(int(status, 16))
+            except ValueError:
+                pass
+        op.finish(result=result, status=label, stage=stage, detail=detail)
 
     def c_echo(
         self, config: TransferConfig, *, timeout: float = TRANSFER_TIMEOUT_SECONDS
     ) -> EchoOutcome:
         config.validate()
+        op = self._begin("C-ECHO", config)
+        try:
+            outcome = self._c_echo(config, timeout, op)
+        except Exception as exc:
+            self._finish(op, result="FAILED", status="", stage="exception", detail=str(exc))
+            raise
+        self._finish(
+            op,
+            result="SUCCESS" if outcome.success else "FAILED",
+            status=outcome.dicom_status,
+            stage="" if outcome.success else "echo",
+            detail=outcome.message,
+        )
+        return outcome
+
+    def _c_echo(self, config: TransferConfig, timeout: float, op: CommOperation | None) -> EchoOutcome:
         AE, _ = self._import_deps()
 
         ae = AE(ae_title=config.calling_ae_title)
@@ -75,13 +165,21 @@ class PynetdicomScu(DicomScu):
         ae.acse_timeout = timeout
         ae.dimse_timeout = timeout
         ae.add_requested_context(VERIFICATION_SOP_CLASS, list(REQUIRED_TRANSFER_SYNTAXES))
+        if op is not None:
+            op.log_proposed_contexts(ae.requested_contexts)
 
-        assoc = ae.associate(config.host, config.port, ae_title=config.called_ae_title)
+        probe = _AssociationProbe()
+        assoc = ae.associate(
+            config.host,
+            config.port,
+            ae_title=config.called_ae_title,
+            evt_handlers=(op.handlers() if op is not None else []) + probe.handlers(),
+        )
         if not assoc.is_established:
             return EchoOutcome(
                 success=False,
                 dicom_status="",
-                message=f"无法与 {config.target_summary} 建立 DICOM Association",
+                message=probe.failure(config)[1],
             )
         try:
             status = assoc.send_c_echo()
@@ -154,8 +252,33 @@ class PynetdicomScu(DicomScu):
         ae.dimse_timeout = timeout
         ae.add_requested_context(sop_class_uid, candidate_ts)
 
+        op = self._begin(
+            "C-STORE",
+            config,
+            sop_instance_uid=str(getattr(ds, "SOPInstanceUID", "")),
+            sop_class_uid=sop_class_uid,
+        )
+        if op is not None:
+            op.log_proposed_contexts(ae.requested_contexts)
+        outcome = self._store(ae, ds, config, sop_class_uid, op)
+        self._finish(
+            op,
+            result=outcome.result.name,
+            status=outcome.dicom_status,
+            stage=outcome.failure_stage,
+            detail=outcome.message,
+        )
+        return outcome
+
+    def _store(self, ae, ds, config: TransferConfig, sop_class_uid: str, op: CommOperation | None) -> TransferOutcome:
+        probe = _AssociationProbe()
         try:
-            assoc = ae.associate(config.host, config.port, ae_title=config.called_ae_title)
+            assoc = ae.associate(
+                config.host,
+                config.port,
+                ae_title=config.called_ae_title,
+                evt_handlers=(op.handlers() if op is not None else []) + probe.handlers(),
+            )
         except Exception as exc:
             return TransferOutcome(
                 result=TransferResult.FAILED,
@@ -179,11 +302,8 @@ class PynetdicomScu(DicomScu):
                     ),
                     can_fallback_secondary_capture=True,
                 )
-            return TransferOutcome(
-                result=TransferResult.FAILED,
-                failure_stage="association",
-                message=f"与 {config.target_summary} 建立 Association 失败（请检查主机、端口与 AE Title）",
-            )
+            stage, message = probe.failure(config)
+            return TransferOutcome(result=TransferResult.FAILED, failure_stage=stage, message=message)
 
         try:
             accepted = [

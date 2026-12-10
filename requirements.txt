@@ -5,3 +5,6 @@ numpy==1.26.4
 pydicom==2.4.4
 pynetdicom==2.1.1
 pytest==8.3.3
+# macOS：按 OpenCV 的设备顺序读取摄像头名称、权限与占用状态（其他平台自动跳过）
+pyobjc-framework-AVFoundation==13.1; sys_platform == "darwin"
+pyobjc-framework-libdispatch==13.1; sys_platform == "darwin"

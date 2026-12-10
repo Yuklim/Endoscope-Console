@@ -17,7 +17,8 @@ Endoscope-Console/
 ├── 设计文档/                          # UML 源码与导出图
 ├── docs/
 │   ├── 接口与数据契约.md              # 第 0 步冻结契约（EndoscopicExam / SQLite / DICOM）
-│   └── 团队分工与开发计划.md          # 三人小组分工、排期、验收标准与 Git 协作规范
+│   ├── 团队分工与开发计划.md          # 三人小组分工、排期、验收标准与 Git 协作规范
+│   └── DICOM一致性声明.md             # SCU 角色、SOP Class、Transfer Syntax 与状态码处理
 ├── src/
 │   └── endoscope_console/
 │       ├── config.py                 # 常量、路径、默认参数、ID/UID 生成规则
@@ -31,11 +32,16 @@ Endoscope-Console/
 │       ├── ui/                       # PyQt5 界面（MainWindow、任务一录入面板等）
 │       └── app.py                    # 应用组装与启动入口
 ├── run.py                            # 桌面端便捷启动脚本
+├── start.command / start.bat         # 一键启动脚本（macOS / Windows），自动建环境、装依赖
 ├── tools/
 │   └── mock_pacs_scp.py              # 本地模拟 PACS（DICOM SCP）
 └── tests/
     ├── test_step0_contracts.py       # 第 0 步契约与真 DICOM 联调测试
-    └── test_task1_patient_exam_ui.py # 任务一服务与 PyQt5 界面测试
+    ├── test_task1_patient_exam_ui.py # 任务一服务与 PyQt5 界面测试
+    ├── test_task2_capture_dicom.py   # 采集、调参与 DICOM 落盘（成员 A）
+    ├── test_task2_db_index.py        # 索引查询、一致性体检、CSV 导出与总装（成员 B）
+    ├── test_task3_transfer.py        # C-ECHO / C-STORE、重试、降级（成员 C，连模拟 PACS）
+    └── test_integration_end_to_end.py # 建档 → 采集 → 索引 → 发送全链路
 ```
 
 ---
@@ -49,7 +55,7 @@ Endoscope-Console/
 1. `docs/团队分工与开发计划.md`：确认本人的角色（成员 A / B / C）、专属分支、专属文件和验收清单。
 2. `docs/接口与数据契约.md`：确认已冻结的 `EndoscopicExam`、SQLite 6 张表结构与 DICOM 标签映射。
 3. `PRD-内窥镜采集Console.md` 与 `openspec/changes/define-endoscope-acquisition-requirements/specs/`：核对正反向验收要求与文案红线。
-4. （仅成员 A 必读）`HD-WebCam-使用说明与设备信息.md`：必须按设备名 `HD WebCam` + VID `0x04F2` / PID `0xB6FF` 识别，固定 `392×392@30fps`，禁止写死索引 `0`。
+4. （仅成员 A 必读）`HD-WebCam-使用说明与设备信息.md`：必须按设备名 `HD WebCam` + VID `0x04F2` / PID `0xB63F` 识别，固定 `392×392@30fps`，禁止写死索引 `0`。
 
 ### 2. 三人分工与文件所有权边界
 
@@ -102,6 +108,17 @@ git push -u origin feat/capture-dicom
 
 ## 快速搭建环境与启动
 
+### 一键启动（推荐）
+
+| 系统 | 只启动程序 | 同时启动本机模拟 PACS（127.0.0.1:11112，Called AE = MOCK_PACS） |
+| --- | --- | --- |
+| macOS | 双击 `start.command` | 终端运行 `./start.command --pacs`（程序退出时模拟 PACS 一起关闭，日志在 `data/mock_pacs.log`） |
+| Windows | 双击 `start.bat` | 命令行运行 `start.bat --pacs`（模拟 PACS 在单独窗口运行，用完关掉该窗口） |
+
+脚本第一次运行会自动创建 `.venv` 并安装依赖；`requirements.txt` 有变化时会自动补装，其余时候直接启动。需要先装好 Python 3.11。
+
+### 手动搭建
+
 建议使用 Python 3.11 独立虚拟环境：
 
 ```bash
@@ -112,11 +129,20 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 启动桌面程序（任务一已可用）
+### 启动桌面程序（三个任务均已接入主窗口；无摄像头时在采集页选「Mock 内窥镜」）
 
 ```bash
 .venv/bin/python run.py
 ```
+
+### 接真实内窥镜前先自检
+
+```bash
+PYTHONPATH=src .venv/bin/python tools/camera_check.py            # 列出摄像头、核对 VID/PID、测帧率并保存快照
+PYTHONPATH=src .venv/bin/python tools/camera_check.py --unplug-test  # 拔线检测耗时
+```
+
+完整的真机测试步骤与记录表见 `docs/真机测试清单.md`。
 
 ### 运行全量测试
 
@@ -137,4 +163,13 @@ PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --mode sc_only
 
 # 模拟对端处理失败返回 0x0110（测试失败保留文件与重试）
 PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --mode reject
+
+# 严格校验 Called AE，填错就拒绝关联（测试关联被拒的提示与日志）
+PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --strict-ae
 ```
+
+模拟 PACS 默认把接收端视角的 DICOM 通信日志打印到控制台，并写入 `mock_pacs_logs/`（`--no-log` 关闭）。
+
+### DICOM 通信日志
+
+软件每次 C-ECHO / C-STORE 都会把关联建立或拒绝、上下文协商、请求与响应、状态码和耗时逐行写入 `data/logs/dicom_comm_YYYYMMDD.log`。在「任务三 → DICOM 通信日志」中可按日期或选中图像查看并导出。日志格式与排查方法见 `docs/DICOM一致性声明.md` 第 6 节。

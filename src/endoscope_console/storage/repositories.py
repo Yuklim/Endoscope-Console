@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import dataclass
 from datetime import datetime
 
 from endoscope_console.config import (
@@ -22,6 +23,67 @@ from endoscope_console.models.domain import (
 )
 from endoscope_console.models.enums import ImageStatus, TransferResult
 from endoscope_console.storage.database import Database
+
+
+def _like_contains(keyword: str) -> str:
+    """把用户输入转成 LIKE 子串模式，转义 % 和 _，避免它们被当成通配符。"""
+    escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
+@dataclass(frozen=True)
+class ImageIndexRow:
+    """联表查询的影像索引记录（聚合患者、检查、图像与最近发送状态）。"""
+
+    image: ImageInstance
+    patient_name: str
+    patient_sex: str
+    patient_birth_date: str
+    study_instance_uid: str
+    exam_datetime: str
+    exam_type: str
+    body_part: str
+    operator_name: str
+    attempt_count: int = 0
+    last_transfer_result: str = ""
+    last_transfer_time: str = ""
+
+
+@dataclass(frozen=True)
+class DatabaseStats:
+    """数据库核心实体与发送状态统计摘要。"""
+
+    total_patients: int
+    total_exams: int
+    total_images: int
+    sent_images: int
+    unsent_images: int
+    failed_images: int
+    missing_files: int
+
+
+@dataclass(frozen=True)
+class TransferExportRow:
+    """用于 CSV 导出的联表传输尝试记录（PRD FR-17）。"""
+
+    attempt_id: int
+    sop_instance_uid: str
+    patient_id: str
+    patient_name: str
+    exam_id: str
+    study_instance_uid: str
+    target_host: str
+    target_port: int
+    calling_ae_title: str
+    called_ae_title: str
+    sop_class_uid: str
+    transfer_syntax_uid: str
+    started_at: str
+    finished_at: str
+    result: str
+    dicom_status: str
+    failure_stage: str
+    message: str
 
 
 class PatientRepository:
@@ -390,6 +452,162 @@ class ImageRepository:
             rows = conn.execute("SELECT file_path FROM images").fetchall()
         return {str(r["file_path"]) for r in rows}
 
+    def list_all(self) -> list[ImageInstance]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM images ORDER BY saved_at DESC, instance_number DESC"
+            ).fetchall()
+        return [self._row_to_model(r) for r in rows]
+
+    def search_index(
+        self,
+        *,
+        patient_keyword: str = "",
+        exam_id: str = "",
+        status: ImageStatus | None = None,
+        sent: bool | None = None,
+        date_from: str = "",
+        date_to: str = "",
+    ) -> list[ImageIndexRow]:
+        """多条件联表检索影像索引（支持患者、检查、状态、sent 标志与日期范围）。"""
+        clauses: list[str] = []
+        params: list[object] = []
+
+        kw = patient_keyword.strip()
+        if kw:
+            like = _like_contains(kw)
+            clauses.append("(p.patient_id LIKE ? ESCAPE '\\' OR p.name LIKE ? ESCAPE '\\')")
+            params.extend([like, like])
+
+        exam_kw = exam_id.strip()
+        if exam_kw:
+            clauses.append("i.exam_id LIKE ? ESCAPE '\\'")
+            params.append(_like_contains(exam_kw))
+
+        if status is not None:
+            clauses.append("i.status = ?")
+            params.append(status.value)
+
+        if sent is not None:
+            clauses.append("i.sent = ?")
+            params.append(1 if sent else 0)
+
+        df = date_from.strip()
+        if df:
+            clauses.append("substr(i.captured_at, 1, 10) >= ?")
+            params.append(df[:10])
+
+        dt = date_to.strip()
+        if dt:
+            clauses.append("substr(i.captured_at, 1, 10) <= ?")
+            params.append(dt[:10])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT
+                i.*,
+                p.name AS patient_name,
+                p.sex AS patient_sex,
+                p.birth_date AS patient_birth_date,
+                e.study_instance_uid AS study_instance_uid,
+                e.exam_datetime AS exam_datetime,
+                e.exam_type AS exam_type,
+                e.body_part AS body_part,
+                e.operator_name AS operator_name,
+                (
+                    SELECT COUNT(*)
+                    FROM transfer_attempts ta
+                    WHERE ta.sop_instance_uid = i.sop_instance_uid
+                ) AS attempt_count,
+                COALESCE((
+                    SELECT ta.result
+                    FROM transfer_attempts ta
+                    WHERE ta.sop_instance_uid = i.sop_instance_uid
+                    ORDER BY ta.attempt_id DESC
+                    LIMIT 1
+                ), '') AS last_transfer_result,
+                COALESCE((
+                    SELECT COALESCE(ta.finished_at, ta.started_at)
+                    FROM transfer_attempts ta
+                    WHERE ta.sop_instance_uid = i.sop_instance_uid
+                    ORDER BY ta.attempt_id DESC
+                    LIMIT 1
+                ), '') AS last_transfer_time
+            FROM images i
+            JOIN exams e ON e.exam_id = i.exam_id
+            JOIN patients p ON p.patient_id = i.patient_id
+            {where_sql}
+            ORDER BY i.captured_at DESC, i.instance_number DESC
+        """
+        with self._db.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [self._row_to_index_row(r) for r in rows]
+
+    def get_index_row(self, sop_instance_uid: str) -> ImageIndexRow | None:
+        sql = """
+            SELECT
+                i.*,
+                p.name AS patient_name,
+                p.sex AS patient_sex,
+                p.birth_date AS patient_birth_date,
+                e.study_instance_uid AS study_instance_uid,
+                e.exam_datetime AS exam_datetime,
+                e.exam_type AS exam_type,
+                e.body_part AS body_part,
+                e.operator_name AS operator_name,
+                (
+                    SELECT COUNT(*)
+                    FROM transfer_attempts ta
+                    WHERE ta.sop_instance_uid = i.sop_instance_uid
+                ) AS attempt_count,
+                COALESCE((
+                    SELECT ta.result
+                    FROM transfer_attempts ta
+                    WHERE ta.sop_instance_uid = i.sop_instance_uid
+                    ORDER BY ta.attempt_id DESC
+                    LIMIT 1
+                ), '') AS last_transfer_result,
+                COALESCE((
+                    SELECT COALESCE(ta.finished_at, ta.started_at)
+                    FROM transfer_attempts ta
+                    WHERE ta.sop_instance_uid = i.sop_instance_uid
+                    ORDER BY ta.attempt_id DESC
+                    LIMIT 1
+                ), '') AS last_transfer_time
+            FROM images i
+            JOIN exams e ON e.exam_id = i.exam_id
+            JOIN patients p ON p.patient_id = i.patient_id
+            WHERE i.sop_instance_uid = ?
+        """
+        with self._db.connect() as conn:
+            row = conn.execute(sql, (sop_instance_uid,)).fetchone()
+        return self._row_to_index_row(row) if row else None
+
+    def get_stats(self) -> DatabaseStats:
+        with self._db.connect() as conn:
+            total_patients = int(conn.execute("SELECT COUNT(*) FROM patients").fetchone()[0])
+            total_exams = int(conn.execute("SELECT COUNT(*) FROM exams").fetchone()[0])
+            row = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_images,
+                    COALESCE(SUM(CASE WHEN sent = 1 THEN 1 ELSE 0 END), 0) AS sent_images,
+                    COALESCE(SUM(CASE WHEN sent = 0 THEN 1 ELSE 0 END), 0) AS unsent_images,
+                    COALESCE(SUM(CASE WHEN status = 'SEND_FAILED' THEN 1 ELSE 0 END), 0) AS failed_images,
+                    COALESCE(SUM(CASE WHEN status = 'FILE_MISSING' THEN 1 ELSE 0 END), 0) AS missing_files
+                FROM images
+                """
+            ).fetchone()
+        return DatabaseStats(
+            total_patients=total_patients,
+            total_exams=total_exams,
+            total_images=int(row["total_images"]),
+            sent_images=int(row["sent_images"]),
+            unsent_images=int(row["unsent_images"]),
+            failed_images=int(row["failed_images"]),
+            missing_files=int(row["missing_files"]),
+        )
+
     def update_status(
         self,
         sop_instance_uid: str,
@@ -433,6 +651,23 @@ class ImageRepository:
             saved_at=row["saved_at"],
             status=ImageStatus(row["status"]),
             sent=bool(row["sent"]),
+        )
+
+    @classmethod
+    def _row_to_index_row(cls, row: sqlite3.Row) -> ImageIndexRow:
+        return ImageIndexRow(
+            image=cls._row_to_model(row),
+            patient_name=row["patient_name"],
+            patient_sex=row["patient_sex"],
+            patient_birth_date=row["patient_birth_date"],
+            study_instance_uid=row["study_instance_uid"],
+            exam_datetime=row["exam_datetime"],
+            exam_type=row["exam_type"],
+            body_part=row["body_part"],
+            operator_name=row["operator_name"],
+            attempt_count=int(row["attempt_count"]),
+            last_transfer_result=str(row["last_transfer_result"]),
+            last_transfer_time=str(row["last_transfer_time"]),
         )
 
 
@@ -561,11 +796,113 @@ class TransferAttemptRepository:
                 """,
                 (sop_instance_uid,),
             ).fetchall()
+        return [self._row_to_model(r) for r in rows]
+
+    def list_unfinished(self) -> list[TransferAttempt]:
+        """返回结果仍为 SENDING 的尝试记录（程序在发送中途退出时会留下这类记录）。"""
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM transfer_attempts WHERE result = ? ORDER BY attempt_id ASC",
+                (TransferResult.SENDING.value,),
+            ).fetchall()
+        return [self._row_to_model(r) for r in rows]
+
+    @staticmethod
+    def _row_to_model(r: sqlite3.Row) -> TransferAttempt:
+        return TransferAttempt(
+            attempt_id=int(r["attempt_id"]),
+            sop_instance_uid=r["sop_instance_uid"],
+            config_id=r["config_id"],
+            target_host=r["target_host"],
+            target_port=int(r["target_port"]),
+            calling_ae_title=r["calling_ae_title"],
+            called_ae_title=r["called_ae_title"],
+            sop_class_uid=r["sop_class_uid"],
+            transfer_syntax_uid=r["transfer_syntax_uid"],
+            started_at=r["started_at"],
+            finished_at=r["finished_at"],
+            result=TransferResult(r["result"]),
+            dicom_status=r["dicom_status"],
+            failure_stage=r["failure_stage"],
+            message=r["message"],
+        )
+
+    def list_for_export(
+        self,
+        *,
+        patient_keyword: str = "",
+        exam_id: str = "",
+        result: TransferResult | None = None,
+        date_from: str = "",
+        date_to: str = "",
+    ) -> list[TransferExportRow]:
+        """联表查询传输尝试记录供 CSV 导出（PRD FR-17）。"""
+        clauses: list[str] = []
+        params: list[object] = []
+
+        kw = patient_keyword.strip()
+        if kw:
+            like = _like_contains(kw)
+            clauses.append("(p.patient_id LIKE ? ESCAPE '\\' OR p.name LIKE ? ESCAPE '\\')")
+            params.extend([like, like])
+
+        exam_kw = exam_id.strip()
+        if exam_kw:
+            clauses.append("i.exam_id LIKE ? ESCAPE '\\'")
+            params.append(_like_contains(exam_kw))
+
+        if result is not None:
+            clauses.append("ta.result = ?")
+            params.append(result.value)
+
+        df = date_from.strip()
+        if df:
+            clauses.append("substr(ta.started_at, 1, 10) >= ?")
+            params.append(df[:10])
+
+        dt = date_to.strip()
+        if dt:
+            clauses.append("substr(ta.started_at, 1, 10) <= ?")
+            params.append(dt[:10])
+
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT
+                ta.attempt_id,
+                ta.sop_instance_uid,
+                i.patient_id,
+                p.name AS patient_name,
+                i.exam_id,
+                e.study_instance_uid,
+                ta.target_host,
+                ta.target_port,
+                ta.calling_ae_title,
+                ta.called_ae_title,
+                ta.sop_class_uid,
+                ta.transfer_syntax_uid,
+                ta.started_at,
+                COALESCE(ta.finished_at, '') AS finished_at,
+                ta.result,
+                ta.dicom_status,
+                ta.failure_stage,
+                ta.message
+            FROM transfer_attempts ta
+            JOIN images i ON i.sop_instance_uid = ta.sop_instance_uid
+            JOIN exams e ON e.exam_id = i.exam_id
+            JOIN patients p ON p.patient_id = i.patient_id
+            {where_sql}
+            ORDER BY ta.attempt_id DESC
+        """
+        with self._db.connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
         return [
-            TransferAttempt(
+            TransferExportRow(
                 attempt_id=int(r["attempt_id"]),
                 sop_instance_uid=r["sop_instance_uid"],
-                config_id=r["config_id"],
+                patient_id=r["patient_id"],
+                patient_name=r["patient_name"],
+                exam_id=r["exam_id"],
+                study_instance_uid=r["study_instance_uid"],
                 target_host=r["target_host"],
                 target_port=int(r["target_port"]),
                 calling_ae_title=r["calling_ae_title"],
@@ -574,7 +911,7 @@ class TransferAttemptRepository:
                 transfer_syntax_uid=r["transfer_syntax_uid"],
                 started_at=r["started_at"],
                 finished_at=r["finished_at"],
-                result=TransferResult(r["result"]),
+                result=r["result"],
                 dicom_status=r["dicom_status"],
                 failure_stage=r["failure_stage"],
                 message=r["message"],
@@ -586,7 +923,20 @@ class TransferAttemptRepository:
 class AuditRepository:
     """脱敏操作日志仓储（PRD FR-14）。"""
 
-    _FORBIDDEN_SUBSTRINGS = ("password", "secret", "token", "private_key")
+    _FORBIDDEN_SUBSTRINGS = (
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "private_key",
+        "api_key",
+        "apikey",
+        "credential",
+        "密码",
+        "口令",
+        "密钥",
+        "私钥",
+    )
 
     def __init__(self, db: Database) -> None:
         self._db = db
