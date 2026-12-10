@@ -237,6 +237,10 @@ class MainWindow(QMainWindow):
             )
             event.ignore()
             return
+        # 子页面的 closeEvent 不会随主窗口关闭触发，这里显式停掉预览线程并释放摄像头
+        shutdown = getattr(self.capture_tab, "shutdown", None)
+        if callable(shutdown):
+            shutdown()
         super().closeEvent(event)
 
     def _on_external_data_changed(self, *_: object) -> None:

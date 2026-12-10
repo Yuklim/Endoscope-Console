@@ -9,6 +9,7 @@ from pathlib import Path
 
 from endoscope_console.config import DEFAULT_DB_PATH, DEFAULT_DICOM_DIR
 from endoscope_console.dicom.encoder import DicomEncoder
+from endoscope_console.services.capture_service import CaptureService
 from endoscope_console.services.image_index_service import (
     ConsistencyReport,
     ImageIndexService,
@@ -43,6 +44,7 @@ class AppContext:
     transfer_attempts: TransferAttemptRepository
     audits: AuditRepository
     patient_exam_service: PatientExamService
+    capture_service: CaptureService
     image_index_service: ImageIndexService
     transfer_service: TransferService
     # 启动自检结果；关闭自检时为 None。主窗口据此提示技师（PRD FR-09：启动时检查孤儿文件并报告）
@@ -79,6 +81,15 @@ def create_app_context(
         audits=audits,
         local_storage=local_storage,
     )
+    capture_service = CaptureService(
+        session=session,
+        images=images,
+        storage=local_storage,
+        audits=audits,
+        encoder=DicomEncoder(),
+        # 处理后原图（PNG）供 Secondary Capture 降级重编码，放在 DICOM 主目录旁边
+        raw_dir=Path(dicom_dir).parent / "raw_cache",
+    )
     transfer_service = TransferService(
         scu=PynetdicomScu(),
         images=images,
@@ -105,6 +116,7 @@ def create_app_context(
         transfer_attempts=transfer_attempts,
         audits=audits,
         patient_exam_service=patient_exam_service,
+        capture_service=capture_service,
         image_index_service=image_index_service,
         transfer_service=transfer_service,
         startup_report=startup_report,
@@ -129,6 +141,7 @@ def main() -> int:
     configure_qt_plugin_path()
     from PyQt5.QtWidgets import QApplication
 
+    from endoscope_console.ui.capture_tab import CaptureTab
     from endoscope_console.ui.main_window import MainWindow
     from endoscope_console.ui.transfer_tab import TransferTab
 
@@ -139,6 +152,7 @@ def main() -> int:
         image_index_service=ctx.image_index_service,
         startup_report=ctx.startup_report,
     )
+    window.attach_capture_tab(CaptureTab(ctx.capture_service, ctx.session))
     window.attach_transfer_tab(TransferTab(ctx.transfer_service, ctx.session))
     window.show()
     return app.exec_()

@@ -17,7 +17,8 @@ Endoscope-Console/
 ├── 设计文档/                          # UML 源码与导出图
 ├── docs/
 │   ├── 接口与数据契约.md              # 第 0 步冻结契约（EndoscopicExam / SQLite / DICOM）
-│   └── 团队分工与开发计划.md          # 三人小组分工、排期、验收标准与 Git 协作规范
+│   ├── 团队分工与开发计划.md          # 三人小组分工、排期、验收标准与 Git 协作规范
+│   └── DICOM一致性声明.md             # SCU 角色、SOP Class、Transfer Syntax 与状态码处理
 ├── src/
 │   └── endoscope_console/
 │       ├── config.py                 # 常量、路径、默认参数、ID/UID 生成规则
@@ -35,7 +36,11 @@ Endoscope-Console/
 │   └── mock_pacs_scp.py              # 本地模拟 PACS（DICOM SCP）
 └── tests/
     ├── test_step0_contracts.py       # 第 0 步契约与真 DICOM 联调测试
-    └── test_task1_patient_exam_ui.py # 任务一服务与 PyQt5 界面测试
+    ├── test_task1_patient_exam_ui.py # 任务一服务与 PyQt5 界面测试
+    ├── test_task2_capture_dicom.py   # 采集、调参与 DICOM 落盘（成员 A）
+    ├── test_task2_db_index.py        # 索引查询、一致性体检、CSV 导出与总装（成员 B）
+    ├── test_task3_transfer.py        # C-ECHO / C-STORE、重试、降级（成员 C，连模拟 PACS）
+    └── test_integration_end_to_end.py # 建档 → 采集 → 索引 → 发送全链路
 ```
 
 ---
@@ -112,7 +117,7 @@ pip install --upgrade pip
 pip install -r requirements.txt
 ```
 
-### 启动桌面程序（任务一已可用）
+### 启动桌面程序（三个任务均已接入主窗口；无摄像头时在采集页选「Mock 内窥镜」）
 
 ```bash
 .venv/bin/python run.py
