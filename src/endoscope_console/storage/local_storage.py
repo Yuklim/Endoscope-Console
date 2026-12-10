@@ -36,7 +36,9 @@ class LocalStorage:
             writer(tmp_path)
             if not tmp_path.exists() or tmp_path.stat().st_size == 0:
                 raise IOError("写入的临时文件不存在或为空")
-            with tmp_path.open("rb") as f:
+            # 必须以可写方式打开：Windows 上 fsync（FlushFileBuffers）要求句柄有写权限，
+            # 只读打开会报 [Errno 9] Bad file descriptor，导致每次保存都失败
+            with tmp_path.open("r+b") as f:
                 os.fsync(f.fileno())
             if validator is not None:
                 validator(tmp_path)
