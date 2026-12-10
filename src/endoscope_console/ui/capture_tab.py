@@ -15,7 +15,6 @@ from PyQt5.QtWidgets import (
     QComboBox,
     QDialog,
     QDialogButtonBox,
-    QFormLayout,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -26,6 +25,7 @@ from PyQt5.QtWidgets import (
 )
 
 from endoscope_console.capture.device_adapter import CapturedFrame, DeviceAdapter, MockDeviceAdapter
+from endoscope_console.capture.image_processing import adjust_brightness_contrast_bytes
 from endoscope_console.capture.uvc_adapter import UvcDeviceAdapter
 from endoscope_console.config import (
     BRIGHTNESS_DEFAULT,
@@ -46,6 +46,24 @@ from endoscope_console.ui.styles import (
     FEEDBACK_INFO,
     FEEDBACK_SUCCESS,
 )
+
+
+# 亮度/对比度滑块：加粗轨道、加大把手，便于在操作台上拖动
+_SLIDER_STYLE = """
+QSlider::groove:horizontal {
+    height: 8px; border-radius: 4px; background: #D9E2EC;
+}
+QSlider::sub-page:horizontal {
+    height: 8px; border-radius: 4px; background: #2F80ED;
+}
+QSlider::handle:horizontal {
+    width: 22px; height: 22px; margin: -8px 0; border-radius: 11px;
+    background: #FFFFFF; border: 2px solid #2F80ED;
+}
+QSlider::handle:horizontal:hover { background: #EAF2FD; }
+QSlider::sub-page:horizontal:disabled { background: #BCCCDC; }
+QSlider::handle:horizontal:disabled { border-color: #BCCCDC; background: #F0F4F8; }
+"""
 
 
 class _PreviewWorker(QThread):
@@ -214,19 +232,22 @@ class CaptureTab(QWidget):
         layout.setSpacing(10)
 
         adjust_box = QGroupBox("2. 亮度/对比度调参（预览与保存像素一致，FR-06）")
-        adjust_layout = QFormLayout(adjust_box)
-        adjust_layout.setSpacing(8)
+        adjust_layout = QVBoxLayout(adjust_box)
+        adjust_layout.setSpacing(6)
 
+        # 每个参数两行：上面是名称和当前值，下面滑块独占整行，尽量拉长便于拖动
         self.brightness_slider = self._make_param_slider()
-        self.brightness_value_label = QLabel(str(BRIGHTNESS_DEFAULT))
-        adjust_layout.addRow("亮度：", self._slider_row(self.brightness_slider, self.brightness_value_label))
+        self.brightness_value_label = self._make_value_label(BRIGHTNESS_DEFAULT)
+        self._add_param_block(adjust_layout, "亮度", self.brightness_slider, self.brightness_value_label)
+        adjust_layout.addSpacing(8)
 
         self.contrast_slider = self._make_param_slider()
-        self.contrast_value_label = QLabel(str(CONTRAST_DEFAULT))
-        adjust_layout.addRow("对比度：", self._slider_row(self.contrast_slider, self.contrast_value_label))
+        self.contrast_value_label = self._make_value_label(CONTRAST_DEFAULT)
+        self._add_param_block(adjust_layout, "对比度", self.contrast_slider, self.contrast_value_label)
+        adjust_layout.addSpacing(8)
 
         self.reset_params_btn = QPushButton("恢复默认")
-        adjust_layout.addRow("", self.reset_params_btn)
+        adjust_layout.addWidget(self.reset_params_btn)
 
         layout.addWidget(adjust_box)
 
@@ -254,16 +275,39 @@ class CaptureTab(QWidget):
         slider.setSingleStep(BRIGHTNESS_STEP)
         slider.setPageStep(BRIGHTNESS_STEP * 2)
         slider.setValue(BRIGHTNESS_DEFAULT)
+        slider.setMinimumHeight(32)
+        slider.setMinimumWidth(200)
+        slider.setStyleSheet(_SLIDER_STYLE)
         return slider
 
     @staticmethod
-    def _slider_row(slider: QSlider, value_label: QLabel) -> QWidget:
-        row = QWidget()
-        layout = QHBoxLayout(row)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(slider, stretch=1)
-        layout.addWidget(value_label)
-        return row
+    def _format_param(value: int) -> str:
+        return f"{value:+d}" if value else "0"
+
+    def _make_value_label(self, value: int) -> QLabel:
+        # 固定宽度：数值从 "0" 变成 "-100" 时标签不变宽，滑块长度也就不跟着变（否则拖动时会抖）
+        label = QLabel(self._format_param(value))
+        label.setAlignment(Qt.AlignCenter)
+        label.setFixedWidth(label.fontMetrics().horizontalAdvance("-100") + 24)
+        label.setStyleSheet(
+            "font-weight: 700; color: #102A43; background-color: #F0F4F8; "
+            "border: 1px solid #D9E2EC; border-radius: 4px; padding: 3px 0;"
+        )
+        return label
+
+    @staticmethod
+    def _add_param_block(layout: QVBoxLayout, title: str, slider: QSlider, value_label: QLabel) -> None:
+        header = QHBoxLayout()
+        name = QLabel(title)
+        name.setStyleSheet("font-weight: 600;")
+        header.addWidget(name)
+        header.addStretch(1)
+        range_hint = QLabel(f"{BRIGHTNESS_MIN} ~ +{BRIGHTNESS_MAX}")
+        range_hint.setStyleSheet("color: #829AB1;")
+        header.addWidget(range_hint)
+        header.addWidget(value_label)
+        layout.addLayout(header)
+        layout.addWidget(slider)
 
     # ---------- 信号连接 ----------
 
@@ -415,8 +459,12 @@ class CaptureTab(QWidget):
             self._fps_start = time.monotonic()
 
     def _update_preview_image(self, frame: CapturedFrame) -> None:
+        # 预览按当前滑块实时套用亮度/对比度（PRD FR-06），与拍照存图用同一个公式
+        rgb = adjust_brightness_contrast_bytes(
+            frame.rgb_bytes, self.brightness_slider.value(), self.contrast_slider.value()
+        )
         image = QImage(
-            frame.rgb_bytes, frame.width, frame.height, frame.width * 3, QImage.Format_RGB888
+            rgb, frame.width, frame.height, frame.width * 3, QImage.Format_RGB888
         ).copy()
         pixmap = QPixmap.fromImage(image)
         self.preview_label.setText("")
@@ -469,10 +517,10 @@ class CaptureTab(QWidget):
         self._show_feedback("已恢复默认亮度/对比度（0 / 0）。", "info")
 
     def _on_brightness_changed(self, value: int) -> None:
-        self.brightness_value_label.setText(str(value))
+        self.brightness_value_label.setText(self._format_param(value))
 
     def _on_contrast_changed(self, value: int) -> None:
-        self.contrast_value_label.setText(str(value))
+        self.contrast_value_label.setText(self._format_param(value))
 
     # ---------- 会话与按钮状态 ----------
 

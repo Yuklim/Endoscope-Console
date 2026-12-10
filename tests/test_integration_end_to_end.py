@@ -193,6 +193,43 @@ class EndToEndIntegrationTestCase(unittest.TestCase):
         tab._on_frame_ready(tab._adapter.read_frame())
         self.assertTrue(tab.capture_btn.isEnabled())
 
+    def test_preview_applies_brightness_and_contrast_live(self) -> None:
+        # 真机测试 3.7 发现：拖滑块预览不变，只有存图时才生效；PRD FR-06 要求预览实时变化
+        from endoscope_console.capture.device_adapter import CapturedFrame
+
+        tab = self.capture_tab
+        frame = CapturedFrame(width=8, height=8, rgb_bytes=bytes([100]) * (8 * 8 * 3))
+
+        def center_gray() -> int:
+            image = tab.preview_label.pixmap().toImage()
+            return image.pixelColor(image.width() // 2, image.height() // 2).red()
+
+        tab._on_frame_ready(frame)
+        self.assertEqual(center_gray(), 100)
+        tab.brightness_slider.setValue(50)
+        tab._on_frame_ready(frame)
+        self.assertEqual(center_gray(), 150)
+        tab.contrast_slider.setValue(100)  # (100-128)*2+128+50 = 122
+        tab._on_frame_ready(frame)
+        self.assertEqual(center_gray(), 122)
+
+    def test_param_sliders_keep_their_geometry_while_values_change(self) -> None:
+        # 真机测试反馈：拖亮度滑块时，数值标签从 "0" 变成 "-100" 会变宽，把滑块挤短，看起来在抖
+        tab = self.capture_tab
+        self.window.resize(1280, 800)
+        self.window.show()
+        self.window.tabs.setCurrentWidget(tab)
+        QApplication.processEvents()
+        geometries = set()
+        for value in (0, 5, -5, 50, -100, 100, 0):
+            tab.brightness_slider.setValue(value)
+            QApplication.processEvents()
+            geometries.add((tab.brightness_slider.geometry().getRect(), tab.contrast_slider.geometry().getRect()))
+        self.assertEqual(len(geometries), 1, geometries)
+        self.assertEqual(tab.brightness_value_label.text(), "0")
+        tab.brightness_slider.setValue(20)
+        self.assertEqual(tab.brightness_value_label.text(), "+20")
+
 
 if __name__ == "__main__":
     unittest.main()
