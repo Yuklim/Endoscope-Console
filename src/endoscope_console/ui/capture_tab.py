@@ -57,10 +57,10 @@ class _PreviewWorker(QThread):
     def __init__(self, adapter: DeviceAdapter, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._adapter = adapter
-        self._running = False
+        # 在创建时就置 True：若在线程真正开始运行前调用 stop()，run() 不会把停止标志改回去
+        self._running = True
 
     def run(self) -> None:
-        self._running = True
         while self._running:
             try:
                 frame = self._adapter.read_frame()
