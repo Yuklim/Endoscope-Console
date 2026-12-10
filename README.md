@@ -32,6 +32,7 @@ Endoscope-Console/
 │       ├── ui/                       # PyQt5 界面（MainWindow、任务一录入面板等）
 │       └── app.py                    # 应用组装与启动入口
 ├── run.py                            # 桌面端便捷启动脚本
+├── start.command / start.bat         # 一键启动脚本（macOS / Windows），自动建环境、装依赖
 ├── tools/
 │   └── mock_pacs_scp.py              # 本地模拟 PACS（DICOM SCP）
 └── tests/
@@ -106,6 +107,17 @@ git push -u origin feat/capture-dicom
 ---
 
 ## 快速搭建环境与启动
+
+### 一键启动（推荐）
+
+| 系统 | 只启动程序 | 同时启动本机模拟 PACS（127.0.0.1:11112，Called AE = MOCK_PACS） |
+| --- | --- | --- |
+| macOS | 双击 `start.command` | 终端运行 `./start.command --pacs`（程序退出时模拟 PACS 一起关闭，日志在 `data/mock_pacs.log`） |
+| Windows | 双击 `start.bat` | 命令行运行 `start.bat --pacs`（模拟 PACS 在单独窗口运行，用完关掉该窗口） |
+
+脚本第一次运行会自动创建 `.venv` 并安装依赖；`requirements.txt` 有变化时会自动补装，其余时候直接启动。需要先装好 Python 3.11。
+
+### 手动搭建
 
 建议使用 Python 3.11 独立虚拟环境：
 
