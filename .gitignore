@@ -26,3 +26,4 @@ mock_pacs_received/
 camera_check_output/
 fallback_sc/
 raw_cache/
+mock_pacs_logs/

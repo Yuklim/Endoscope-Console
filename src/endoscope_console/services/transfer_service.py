@@ -12,6 +12,7 @@ from __future__ import annotations
 import struct
 import zlib
 from dataclasses import dataclass, field
+from datetime import date
 from pathlib import Path
 from typing import Callable
 
@@ -30,6 +31,7 @@ from endoscope_console.storage.repositories import (
     TransferAttemptRepository,
     TransferConfigRepository,
 )
+from endoscope_console.transfer.comm_log import DicomCommLog
 from endoscope_console.transfer.scu import DicomScu, EchoOutcome, TransferOutcome
 
 NOT_CONFIGURED_MESSAGE = "尚未配置接收端（主机、端口、AE Title），禁止发送，请先在上方保存接收端配置"
@@ -111,8 +113,11 @@ class TransferService:
         encoder: DicomEncoder,
         fallback_storage: LocalStorage,
         timeout: float = TRANSFER_TIMEOUT_SECONDS,
+        comm_log: DicomCommLog | None = None,
     ) -> None:
         self._scu = scu
+        # DICOM 通信日志：SCU 负责写，这里负责查看与导出
+        self._comm_log = comm_log
         self._images = images
         self._attempts = attempts
         self._configs = configs
@@ -184,6 +189,59 @@ class TransferService:
             summary=f"{config.target_summary}：{outcome.dicom_status or '无状态'}",
         )
         return outcome
+
+    # ---------- DICOM 通信日志（联调与故障排查） ----------
+
+    @property
+    def has_comm_log(self) -> bool:
+        return self._comm_log is not None
+
+    def read_comm_log(
+        self,
+        *,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        sop_instance_uid: str | None = None,
+    ) -> list[str]:
+        if self._comm_log is None:
+            return []
+        return self._comm_log.read(date_from=date_from, date_to=date_to, sop_instance_uid=sop_instance_uid)
+
+    def export_comm_log(
+        self,
+        output_path: str | Path,
+        *,
+        date_from: date | None = None,
+        date_to: date | None = None,
+        sop_instance_uid: str | None = None,
+    ) -> int:
+        """导出通信日志文本，返回行数；导出动作记入审计日志（只记文件名与条件，不记内容）。"""
+        if self._comm_log is None:
+            raise RuntimeError("未启用 DICOM 通信日志")
+        try:
+            count = self._comm_log.export(
+                output_path, date_from=date_from, date_to=date_to, sop_instance_uid=sop_instance_uid
+            )
+        except OSError as exc:
+            self._audits.record(
+                action="COMM_LOG_EXPORT",
+                target_type="File",
+                target_id=Path(output_path).name,
+                result="FAIL",
+                summary=f"导出通信日志失败：{exc}",
+            )
+            raise
+        self._audits.record(
+            action="COMM_LOG_EXPORT",
+            target_type="File",
+            target_id=Path(output_path).name,
+            result="SUCCESS",
+            summary=(
+                f"导出 DICOM 通信日志 {count} 行（日期 {date_from or '最早'}~{date_to or '最新'}，"
+                f"图像 {sop_instance_uid or '全部'}）"
+            ),
+        )
+        return count
 
     # ---------- 查询 ----------
 

@@ -6,6 +6,10 @@
   PYTHONPATH=src python3 tools/mock_pacs_scp.py --host 127.0.0.1 --port 11112 --ae MOCK_PACS
   PYTHONPATH=src python3 tools/mock_pacs_scp.py --mode sc_only
   PYTHONPATH=src python3 tools/mock_pacs_scp.py --mode reject
+  PYTHONPATH=src python3 tools/mock_pacs_scp.py --strict-ae      # Called AE 不对就拒绝关联
+
+接收端通信日志（与本软件发送端同一格式）同时打印到控制台并写入 --log-dir（默认 mock_pacs_logs/），
+可与软件「任务三 → DICOM 通信日志」对照排查。
 """
 
 from __future__ import annotations
@@ -35,8 +39,15 @@ def start_mock_pacs(
     out_dir: str | Path = "mock_pacs_received",
     mode: str = "vl_and_sc",
     block: bool = True,
+    log_dir: str | Path | None = None,
+    echo_log: bool = False,
+    strict_ae: bool = False,
 ):
-    """启动本地 DICOM SCP（block=False 时返回 ThreadedAssociationServer 供自动化测试使用）。"""
+    """启动本地 DICOM SCP（block=False 时返回 ThreadedAssociationServer 供自动化测试使用）。
+
+    ``log_dir`` 给定时按 SCP 视角写 DICOM 通信日志；``echo_log`` 同时打印到控制台；
+    ``strict_ae`` 为 True 时 Called AE 与 ``ae_title`` 不一致就拒绝关联（模拟医院 PACS 的白名单/AE 校验）。
+    """
     try:
         from pynetdicom import AE, evt
     except ImportError as exc:
@@ -48,6 +59,7 @@ def start_mock_pacs(
     save_root.mkdir(parents=True, exist_ok=True)
 
     ae = AE(ae_title=ae_title)
+    ae.require_called_aet = strict_ae
     ae.add_supported_context(VERIFICATION_SOP_CLASS, list(REQUIRED_TRANSFER_SYNTAXES))
 
     if mode in ("vl_and_sc", "reject"):
@@ -94,9 +106,16 @@ def start_mock_pacs(
         (evt.EVT_C_ECHO, handle_echo),
         (evt.EVT_C_STORE, handle_store),
     ]
+    if log_dir is not None:
+        from endoscope_console.transfer.comm_log import DicomCommLog
+
+        comm_log = DicomCommLog(log_dir, echo=print if echo_log else None)
+        handlers += comm_log.scp_handlers()
 
     print(
         f"[MOCK_PACS] 启动监听 {host}:{port} | AE={ae_title} | mode={mode} | out={save_root.resolve()}"
+        + (f" | 通信日志={Path(log_dir).resolve()}" if log_dir is not None else "")
+        + (" | 严格校验 Called AE" if strict_ae else "")
     )
     return ae.start_server((host, port), block=block, evt_handlers=handlers)
 
@@ -115,6 +134,13 @@ def main() -> None:
         default="vl_and_sc",
         help="vl_and_sc=全支持 | sc_only=仅支持Secondary Capture | reject=模拟0x0110失败",
     )
+    parser.add_argument(
+        "--log-dir", default="mock_pacs_logs", help="接收端 DICOM 通信日志目录（默认 mock_pacs_logs）"
+    )
+    parser.add_argument("--no-log", action="store_true", help="不写通信日志")
+    parser.add_argument(
+        "--strict-ae", action="store_true", help="Called AE 与 --ae 不一致时拒绝关联"
+    )
     args = parser.parse_args()
 
     try:
@@ -125,6 +151,9 @@ def main() -> None:
             out_dir=args.out_dir,
             mode=args.mode,
             block=True,
+            log_dir=None if args.no_log else args.log_dir,
+            echo_log=not args.no_log,
+            strict_ae=args.strict_ae,
         )
     except KeyboardInterrupt:
         print("\n[MOCK_PACS] 已停止。")

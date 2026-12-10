@@ -27,6 +27,7 @@ from endoscope_console.storage.repositories import (
     TransferAttemptRepository,
     TransferConfigRepository,
 )
+from endoscope_console.transfer.comm_log import DicomCommLog
 from endoscope_console.transfer.scu import PynetdicomScu
 
 
@@ -90,8 +91,11 @@ def create_app_context(
         # 处理后原图（PNG）供 Secondary Capture 降级重编码，放在 DICOM 主目录旁边
         raw_dir=Path(dicom_dir).parent / "raw_cache",
     )
+    # DICOM 通信日志按天写在 data/logs/ 下（不进数据库，不改冻结的 schema）
+    comm_log = DicomCommLog(Path(dicom_dir).parent / "logs")
     transfer_service = TransferService(
-        scu=PynetdicomScu(),
+        scu=PynetdicomScu(comm_log=comm_log),
+        comm_log=comm_log,
         images=images,
         attempts=transfer_attempts,
         configs=transfer_configs,

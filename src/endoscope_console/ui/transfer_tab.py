@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sys
+from datetime import date
+from pathlib import Path
 from typing import Callable
 
 from PyQt5.QtCore import QCoreApplication, Qt, pyqtSignal
@@ -9,6 +12,7 @@ from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QFileDialog,
     QFormLayout,
     QGroupBox,
     QHBoxLayout,
@@ -16,8 +20,10 @@ from PyQt5.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSplitter,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -36,6 +42,7 @@ from endoscope_console.services.transfer_service import (
 )
 from endoscope_console.state.session import ExamSession
 from endoscope_console.storage.repositories import ImageIndexRow
+from endoscope_console.transfer.comm_log import parse_day
 from endoscope_console.transfer.scu import EchoOutcome
 from endoscope_console.transfer.worker import TransferJob, TransferWorker
 from endoscope_console.ui.styles import FEEDBACK_ERROR, FEEDBACK_INFO, FEEDBACK_SUCCESS
@@ -58,6 +65,9 @@ _RESULT_TEXT: dict[TransferResult, str] = {
 }
 
 _RETRYABLE = (ImageStatus.SEND_FAILED, ImageStatus.UNKNOWN)
+# 通信日志页最多显示的行数（更多的用导出查看，避免界面卡顿）
+COMM_LOG_VIEW_MAX_LINES = 2000
+COMM_LOG_TAB_INDEX = 1
 
 
 class TransferTab(QWidget):
@@ -78,12 +88,15 @@ class TransferTab(QWidget):
         self._worker: TransferWorker | None = None
         # 降级确认可替换（自动化测试里不弹窗）；参数为需要降级的图像张数
         self.confirm_fallback: Callable[[int], bool] = self._ask_fallback
+        # 导出路径选择可替换（自动化测试里不弹文件对话框）；参数为建议的文件路径
+        self.choose_comm_log_path: Callable[[str], str] = self._choose_comm_log_path
 
         self._build_ui()
         self._connect_signals()
         self._load_config_into_form()
         self._session.subscribe(self._on_session_changed)
         self.refresh_images()
+        self.refresh_comm_log()
 
     # ---------- UI 构建 ----------
 
@@ -131,9 +144,15 @@ class TransferTab(QWidget):
 
         splitter = QSplitter(Qt.Vertical)
         splitter.addWidget(self._build_image_list())
-        splitter.addWidget(self._build_history())
-        splitter.setStretchFactor(0, 3)
-        splitter.setStretchFactor(1, 2)
+        self.bottom_tabs = QTabWidget()
+        self.bottom_tabs.addTab(self._build_history(), "发送历史")
+        self.bottom_tabs.addTab(self._build_comm_log(), "DICOM 通信日志")
+        self.bottom_tabs.currentChanged.connect(
+            lambda index: self.refresh_comm_log() if index == COMM_LOG_TAB_INDEX else None
+        )
+        splitter.addWidget(self.bottom_tabs)
+        splitter.setStretchFactor(0, 1)
+        splitter.setStretchFactor(1, 1)
         root.addWidget(splitter, stretch=1)
 
     def _build_image_list(self) -> QGroupBox:
@@ -200,7 +219,112 @@ class TransferTab(QWidget):
         layout.addWidget(self.history_table)
         return box
 
+    def _build_comm_log(self) -> QWidget:
+        """DICOM 通信日志：逐步记录关联、协商、请求/响应、状态码和耗时，可导出供联调排查。"""
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(6)
+
+        row = QHBoxLayout()
+        row.addWidget(QLabel("日期："))
+        self.comm_date_input = QLineEdit(date.today().isoformat())
+        self.comm_date_input.setPlaceholderText("YYYY-MM-DD，留空为全部")
+        self.comm_date_input.setFixedWidth(190)
+        row.addWidget(self.comm_date_input)
+        self.comm_selected_only_cb = QCheckBox("只看选中图像")
+        row.addWidget(self.comm_selected_only_cb)
+        row.addStretch(1)
+        self.comm_count_label = QLabel("")
+        self.comm_count_label.setStyleSheet("color: #627D98;")
+        row.addWidget(self.comm_count_label)
+        self.comm_refresh_btn = QPushButton("刷新")
+        self.comm_export_btn = QPushButton("导出通信日志…")
+        self.comm_export_btn.setProperty("role", "primary")
+        row.addWidget(self.comm_refresh_btn)
+        row.addWidget(self.comm_export_btn)
+        layout.addLayout(row)
+
+        self.comm_log_view = QPlainTextEdit()
+        self.comm_log_view.setReadOnly(True)
+        self.comm_log_view.setLineWrapMode(QPlainTextEdit.NoWrap)
+        # 等宽字体要写在样式表里：全局样式表的 font-family 会盖过 setFont
+        mono = "Consolas" if sys.platform.startswith("win") else ("Menlo" if sys.platform == "darwin" else "monospace")
+        self.comm_log_view.setStyleSheet(f'font-family: "{mono}"; font-size: 12px;')
+        self.comm_log_view.setMinimumHeight(200)
+        self.comm_log_view.setPlaceholderText("还没有通信记录：测试连通或发送图像后，这里会逐步显示每次 DICOM 通信的过程。")
+        layout.addWidget(self.comm_log_view, stretch=1)
+
+        hint = QLabel(
+            "每行：时间 级别 [操作编号] 内容，同一次通信的编号相同。排查失败时依次看："
+            "TCP 是否连上 → 关联是否被拒（原因）→ 上下文是否被接受 → C-STORE-RSP 状态码。"
+        )
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: #627D98;")
+        layout.addWidget(hint)
+
+        enabled = self._service.has_comm_log
+        for widget in (self.comm_date_input, self.comm_selected_only_cb, self.comm_refresh_btn, self.comm_export_btn):
+            widget.setEnabled(enabled)
+        return page
+
+    def _comm_log_filters(self) -> tuple[date | None, str | None]:
+        day = parse_day(self.comm_date_input.text())
+        uid = self._selected_uid() if self.comm_selected_only_cb.isChecked() else None
+        return day, (uid or None)
+
+    def refresh_comm_log(self) -> None:
+        if not self._service.has_comm_log:
+            return
+        try:
+            day, uid = self._comm_log_filters()
+        except ValueError as exc:
+            self._show_feedback(str(exc), "error")
+            return
+        if self.comm_selected_only_cb.isChecked() and not uid:
+            self.comm_log_view.setPlainText("")
+            self.comm_count_label.setText("请先在上方图像清单中选中一张图像")
+            return
+        lines = self._service.read_comm_log(date_from=day, date_to=day, sop_instance_uid=uid)
+        shown = lines[-COMM_LOG_VIEW_MAX_LINES:]
+        self.comm_log_view.setPlainText("\n".join(shown))
+        # 滚到最新一行，但横向停在行首，让时间和级别始终可见
+        self.comm_log_view.verticalScrollBar().setValue(self.comm_log_view.verticalScrollBar().maximum())
+        self.comm_log_view.horizontalScrollBar().setValue(0)
+        more = f"（仅显示最后 {len(shown)} 行，导出可得全部）" if len(shown) < len(lines) else ""
+        self.comm_count_label.setText(f"共 {len(lines)} 行{more}")
+
+    def _choose_comm_log_path(self, suggested: str) -> str:
+        path, _ = QFileDialog.getSaveFileName(self, "导出 DICOM 通信日志", suggested, "日志文件 (*.log);;文本文件 (*.txt)")
+        return path
+
+    def _on_export_comm_log(self) -> None:
+        try:
+            day, uid = self._comm_log_filters()
+        except ValueError as exc:
+            self._show_feedback(str(exc), "error")
+            return
+        if self.comm_selected_only_cb.isChecked() and not uid:
+            self._show_feedback("已勾选「只看选中图像」，请先在图像清单中选中一张图像。", "error")
+            return
+        name = f"dicom_comm_{day.strftime('%Y%m%d') if day else 'all'}"
+        if uid:
+            name += f"_{uid[-12:]}"
+        path = self.choose_comm_log_path(str(Path.home() / f"{name}.log"))
+        if not path:
+            return
+        try:
+            count = self._service.export_comm_log(path, date_from=day, date_to=day, sop_instance_uid=uid)
+        except Exception as exc:
+            self._show_feedback(f"导出通信日志失败：{exc}", "error")
+            return
+        self._show_feedback(f"已导出 DICOM 通信日志 {count} 行：{path}", "success")
+
     def _connect_signals(self) -> None:
+        self.comm_refresh_btn.clicked.connect(self.refresh_comm_log)
+        self.comm_export_btn.clicked.connect(self._on_export_comm_log)
+        self.comm_selected_only_cb.toggled.connect(lambda _: self.refresh_comm_log())
+        self.comm_date_input.returnPressed.connect(self.refresh_comm_log)
         self.save_config_btn.clicked.connect(self._on_save_config)
         self.echo_btn.clicked.connect(self._on_echo)
         self.only_current_exam_cb.toggled.connect(lambda _: self.refresh_images())
@@ -310,6 +434,7 @@ class TransferTab(QWidget):
     def _on_echo_done(self, outcome: object) -> None:
         assert isinstance(outcome, EchoOutcome)
         self._show_feedback(outcome.message, "success" if outcome.success else "error")
+        self.refresh_comm_log()
 
     # ---------- 图像清单 ----------
 
@@ -398,6 +523,8 @@ class TransferTab(QWidget):
         self.set_checked([] if all_checked else [r.image.sop_instance_uid for r in self._rows])
 
     def _refresh_history(self) -> None:
+        if self.comm_selected_only_cb.isChecked():
+            self.refresh_comm_log()
         uid = self._selected_uid()
         attempts = self._service.list_attempts(uid) if uid else []
         self.history_table.setRowCount(len(attempts))
@@ -468,6 +595,7 @@ class TransferTab(QWidget):
             self.result_label.setText(self._describe_failures(summary))
             self._show_feedback(f"批量发送完成：{summary.summary_text()}", level)
         self.progress_label.setText("")
+        self.refresh_comm_log()
 
         candidates = summary.fallback_candidates
         if candidates and self.confirm_fallback(len(candidates)):
@@ -496,6 +624,7 @@ class TransferTab(QWidget):
     def _on_fallback_done(self, summary: object) -> None:
         assert isinstance(summary, BatchSummary)
         self.refresh_images()
+        self.refresh_comm_log()
         self.progress_label.setText("")
         level = "success" if summary.success_count == len(summary.results) else "error"
         self._show_feedback(f"Secondary Capture 降级发送完成：{summary.summary_text()}", level)
