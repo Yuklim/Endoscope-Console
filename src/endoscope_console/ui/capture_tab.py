@@ -321,7 +321,8 @@ class CaptureTab(QWidget):
         self._start_preview()
         self._update_button_states()
 
-    def _on_disconnect_clicked(self) -> None:
+    def _release_device(self) -> None:
+        """停止预览并释放摄像头，界面回到未连接状态。"""
         self._stop_preview()
         adapter = self._adapter
         self._adapter = None
@@ -331,6 +332,9 @@ class CaptureTab(QWidget):
                 adapter.disconnect()
             except Exception:
                 pass
+
+    def _on_disconnect_clicked(self) -> None:
+        self._release_device()
         self._set_status("已断开", "info")
         self.fps_label.setText("帧率：-- fps")
         self.preview_label.clear()
@@ -392,7 +396,11 @@ class CaptureTab(QWidget):
             )
 
     def _mark_preview_stale(self, message: str) -> None:
-        self._stop_preview()
+        # 超时或断开：释放设备回到未连接状态（PRD FR-05），并撤下最后一帧，
+        # 避免冻结画面被误认为实时画面
+        self._release_device()
+        self.preview_label.clear()
+        self.preview_label.setText("⚠ 无视频信号，预览已停止\n请检查内窥镜连接后重新点「连接设备」")
         self._set_status(message, "error")
         self.fps_label.setText("帧率：-- fps")
         self._show_feedback(message, "error")

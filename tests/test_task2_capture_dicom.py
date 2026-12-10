@@ -411,6 +411,11 @@ class CaptureTabTestCase(unittest.TestCase):
 
         self.assertFalse(self.tab.capture_btn.isEnabled())
         self.assertIn("超时", self.tab.status_label.text())
+        # 冻结画面被撤下并明确标记；设备已释放，可直接重新连接
+        self.assertIsNone(self.tab.preview_label.pixmap())
+        self.assertIn("无视频信号", self.tab.preview_label.text())
+        self.assertIsNone(self.tab._adapter)
+        self.assertTrue(self.tab.connect_btn.isEnabled())
 
 
 if __name__ == "__main__":
