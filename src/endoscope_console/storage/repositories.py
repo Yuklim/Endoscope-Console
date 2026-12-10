@@ -25,6 +25,12 @@ from endoscope_console.models.enums import ImageStatus, TransferResult
 from endoscope_console.storage.database import Database
 
 
+def _like_contains(keyword: str) -> str:
+    """把用户输入转成 LIKE 子串模式，转义 % 和 _，避免它们被当成通配符。"""
+    escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 @dataclass(frozen=True)
 class ImageIndexRow:
     """联表查询的影像索引记录（聚合患者、检查、图像与最近发送状态）。"""
@@ -469,14 +475,14 @@ class ImageRepository:
 
         kw = patient_keyword.strip()
         if kw:
-            like = f"%{kw}%"
-            clauses.append("(p.patient_id LIKE ? OR p.name LIKE ?)")
+            like = _like_contains(kw)
+            clauses.append("(p.patient_id LIKE ? ESCAPE '\\' OR p.name LIKE ? ESCAPE '\\')")
             params.extend([like, like])
 
         exam_kw = exam_id.strip()
         if exam_kw:
-            clauses.append("i.exam_id LIKE ?")
-            params.append(f"%{exam_kw}%")
+            clauses.append("i.exam_id LIKE ? ESCAPE '\\'")
+            params.append(_like_contains(exam_kw))
 
         if status is not None:
             clauses.append("i.status = ?")
@@ -790,26 +796,36 @@ class TransferAttemptRepository:
                 """,
                 (sop_instance_uid,),
             ).fetchall()
-        return [
-            TransferAttempt(
-                attempt_id=int(r["attempt_id"]),
-                sop_instance_uid=r["sop_instance_uid"],
-                config_id=r["config_id"],
-                target_host=r["target_host"],
-                target_port=int(r["target_port"]),
-                calling_ae_title=r["calling_ae_title"],
-                called_ae_title=r["called_ae_title"],
-                sop_class_uid=r["sop_class_uid"],
-                transfer_syntax_uid=r["transfer_syntax_uid"],
-                started_at=r["started_at"],
-                finished_at=r["finished_at"],
-                result=TransferResult(r["result"]),
-                dicom_status=r["dicom_status"],
-                failure_stage=r["failure_stage"],
-                message=r["message"],
-            )
-            for r in rows
-        ]
+        return [self._row_to_model(r) for r in rows]
+
+    def list_unfinished(self) -> list[TransferAttempt]:
+        """返回结果仍为 SENDING 的尝试记录（程序在发送中途退出时会留下这类记录）。"""
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM transfer_attempts WHERE result = ? ORDER BY attempt_id ASC",
+                (TransferResult.SENDING.value,),
+            ).fetchall()
+        return [self._row_to_model(r) for r in rows]
+
+    @staticmethod
+    def _row_to_model(r: sqlite3.Row) -> TransferAttempt:
+        return TransferAttempt(
+            attempt_id=int(r["attempt_id"]),
+            sop_instance_uid=r["sop_instance_uid"],
+            config_id=r["config_id"],
+            target_host=r["target_host"],
+            target_port=int(r["target_port"]),
+            calling_ae_title=r["calling_ae_title"],
+            called_ae_title=r["called_ae_title"],
+            sop_class_uid=r["sop_class_uid"],
+            transfer_syntax_uid=r["transfer_syntax_uid"],
+            started_at=r["started_at"],
+            finished_at=r["finished_at"],
+            result=TransferResult(r["result"]),
+            dicom_status=r["dicom_status"],
+            failure_stage=r["failure_stage"],
+            message=r["message"],
+        )
 
     def list_for_export(
         self,
@@ -826,14 +842,14 @@ class TransferAttemptRepository:
 
         kw = patient_keyword.strip()
         if kw:
-            like = f"%{kw}%"
-            clauses.append("(p.patient_id LIKE ? OR p.name LIKE ?)")
+            like = _like_contains(kw)
+            clauses.append("(p.patient_id LIKE ? ESCAPE '\\' OR p.name LIKE ? ESCAPE '\\')")
             params.extend([like, like])
 
         exam_kw = exam_id.strip()
         if exam_kw:
-            clauses.append("i.exam_id LIKE ?")
-            params.append(f"%{exam_kw}%")
+            clauses.append("i.exam_id LIKE ? ESCAPE '\\'")
+            params.append(_like_contains(exam_kw))
 
         if result is not None:
             clauses.append("ta.result = ?")
@@ -907,7 +923,20 @@ class TransferAttemptRepository:
 class AuditRepository:
     """脱敏操作日志仓储（PRD FR-14）。"""
 
-    _FORBIDDEN_SUBSTRINGS = ("password", "secret", "token", "private_key")
+    _FORBIDDEN_SUBSTRINGS = (
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "private_key",
+        "api_key",
+        "apikey",
+        "credential",
+        "密码",
+        "口令",
+        "密钥",
+        "私钥",
+    )
 
     def __init__(self, db: Database) -> None:
         self._db = db

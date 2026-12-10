@@ -243,12 +243,14 @@ class Task2DbIndexTestCase(unittest.TestCase):
             self.ctx.images.get(img2.sop_instance_uid).status, ImageStatus.FILE_MISSING
         )
 
-        # 恢复文件后再体检：状态复原为 SAVED（因 sent=False）
+        # 恢复文件后再体检：最近一次发送失败，状态应还原为 SEND_FAILED，而不是抹成 SAVED
         img2_path.write_bytes(backup_bytes)
         report2 = idx_svc.run_consistency_check()
         self.assertEqual(report2.missing_uids, [])
         self.assertEqual(report2.restored_uids, [img2.sop_instance_uid])
-        self.assertEqual(self.ctx.images.get(img2.sop_instance_uid).status, ImageStatus.SAVED)
+        self.assertEqual(
+            self.ctx.images.get(img2.sop_instance_uid).status, ImageStatus.SEND_FAILED
+        )
 
         # CSV 导出验证
         csv_path = self.root / "exports" / "transfers.csv"
@@ -271,6 +273,174 @@ class Task2DbIndexTestCase(unittest.TestCase):
         self.assertEqual(
             reopened.images.get(img1.sop_instance_uid).status, ImageStatus.FILE_MISSING
         )
+
+    def test_consistency_detects_corrupt_and_mismatched_files(self) -> None:
+        data = self._seed_sample_data()
+        idx_svc = self.ctx.image_index_service
+        img1: ImageInstance = data["img1"]  # type: ignore[assignment]
+        img3: ImageInstance = data["img3"]  # type: ignore[assignment]
+
+        # img3 被截断成垃圾内容；img1 被另一张图（img3 的原文件）覆盖
+        img3_bytes = Path(img3.file_path).read_bytes()
+        Path(img3.file_path).write_bytes(b"not a dicom file")
+        Path(img1.file_path).write_bytes(img3_bytes)
+        # 写盘中途崩溃留下的临时文件
+        tmp_file = Path(img1.file_path).with_suffix(".dcm.tmp")
+        tmp_file.write_bytes(b"partial")
+
+        report = idx_svc.run_consistency_check()
+        self.assertCountEqual(
+            report.missing_uids, [img1.sop_instance_uid, img3.sop_instance_uid]
+        )
+        self.assertIn("不是有效的 DICOM", report.missing_reasons[img3.sop_instance_uid])
+        self.assertIn("不一致", report.missing_reasons[img1.sop_instance_uid])
+        self.assertEqual(report.temp_files, [tmp_file])
+        self.assertTrue(tmp_file.exists())  # 只报告不删除
+        self.assertEqual(
+            self.ctx.images.get(img3.sop_instance_uid).status, ImageStatus.FILE_MISSING
+        )
+
+    def test_startup_recovers_interrupted_transfer_as_unknown(self) -> None:
+        data = self._seed_sample_data()
+        img3: ImageInstance = data["img3"]  # type: ignore[assignment]
+        # 模拟发送途中程序退出：尝试记录停在 SENDING，图像状态停在 SENDING
+        pending = self.ctx.transfer_attempts.create(
+            TransferAttempt(
+                sop_instance_uid=img3.sop_instance_uid,
+                target_host="127.0.0.1",
+                target_port=11112,
+                calling_ae_title="ENDO_SCU",
+                called_ae_title="PACS_B",
+                sop_class_uid=img3.sop_class_uid,
+                started_at="2026-12-03T11:00:00",
+            )
+        )
+        self.ctx.images.update_status(img3.sop_instance_uid, ImageStatus.SENDING)
+
+        reopened = create_app_context(db_path=self.db_path, dicom_dir=self.dicom_dir)
+        report = reopened.startup_report
+        assert report is not None
+        self.assertEqual(report.interrupted_transfers, 1)
+        self.assertTrue(report.has_issues)
+
+        last = reopened.transfer_attempts.list_by_image(img3.sop_instance_uid)[-1]
+        self.assertEqual(last.attempt_id, pending.attempt_id)
+        self.assertEqual(last.result, TransferResult.UNKNOWN)
+        self.assertIsNotNone(last.finished_at)
+        image = reopened.images.get(img3.sop_instance_uid)
+        self.assertEqual(image.status, ImageStatus.UNKNOWN)
+        self.assertFalse(image.sent)
+        self.assertEqual(reopened.audits.list_recent(1)[0].action, "STARTUP_SELF_CHECK")
+
+        # 主窗口要把启动自检结果提示出来，打开该页后标记消失
+        window = MainWindow(
+            reopened.patient_exam_service,
+            image_index_service=reopened.image_index_service,
+            startup_report=report,
+        )
+        try:
+            panel = window.image_browser_panel
+            assert panel is not None
+            idx = window.tabs.indexOf(panel)
+            self.assertIn("⚠", window.tabs.tabText(idx))
+            self.assertIn("启动自检发现异常", panel.feedback_label.text())
+            window.tabs.setCurrentIndex(idx)
+            self.assertNotIn("⚠", window.tabs.tabText(idx))
+        finally:
+            window.close()
+
+        # 再次启动时已没有中断记录，不重复报告
+        again = create_app_context(db_path=self.db_path, dicom_dir=self.dicom_dir)
+        assert again.startup_report is not None
+        self.assertEqual(again.startup_report.interrupted_transfers, 0)
+
+    def test_filter_input_validation_escaping_and_export_safety(self) -> None:
+        data = self._seed_sample_data()
+        idx_svc = self.ctx.image_index_service
+        img2: ImageInstance = data["img2"]  # type: ignore[assignment]
+
+        # 日期写错或起止颠倒：报错，而不是静默返回空列表
+        with self.assertRaises(ValueError):
+            idx_svc.search_images(date_from="2026/12/01")
+        with self.assertRaises(ValueError):
+            idx_svc.search_images(date_from="2026-12-03", date_to="2026-12-01")
+        with self.assertRaises(ValueError):
+            idx_svc.export_transfer_records_csv(self.root / "x.csv", date_to="12-01")
+
+        # % 和 _ 按普通字符匹配，不当通配符
+        self.assertEqual(idx_svc.search_images(patient_keyword="%"), [])
+        self.assertEqual(idx_svc.search_images(patient_keyword="_"), [])
+
+        # 日志脱敏覆盖中文关键字
+        entry = self.ctx.audits.record(
+            action="CONFIG", target_type="x", target_id="1", result="SUCCESS",
+            summary="接收端密码=abc123",
+        )
+        self.assertNotIn("abc123", entry.summary)
+
+        # 以 = 开头的说明在 CSV 里加单引号，Excel 打开不会当公式执行
+        attempt = self.ctx.transfer_attempts.create(
+            TransferAttempt(
+                sop_instance_uid=img2.sop_instance_uid,
+                target_host="127.0.0.1",
+                target_port=11112,
+                calling_ae_title="ENDO_SCU",
+                called_ae_title="PACS_B",
+                sop_class_uid=img2.sop_class_uid,
+                started_at="2026-12-04T08:00:00",
+            )
+        )
+        self.ctx.transfer_attempts.finish(
+            attempt.attempt_id, result=TransferResult.FAILED, message="=HYPERLINK(\"x\")"
+        )
+        out = self.root / "safe.csv"
+        idx_svc.export_transfer_records_csv(out)
+        with out.open("r", encoding="utf-8-sig", newline="") as f:
+            rows = list(csv.reader(f))
+        self.assertEqual(rows[1][17], "'=HYPERLINK(\"x\")")
+
+    def test_ui_date_error_selection_and_thumbnail_labels(self) -> None:
+        data = self._seed_sample_data()
+        img2: ImageInstance = data["img2"]  # type: ignore[assignment]
+        window = MainWindow(
+            self.ctx.patient_exam_service,
+            image_index_service=self.ctx.image_index_service,
+        )
+        try:
+            panel = window.image_browser_panel
+            assert panel is not None
+            self.assertEqual(panel.image_table.rowCount(), 3)
+
+            # 日期写错：提示错误，列表保持原样
+            panel.date_from_input.setText("2026/12/01")
+            panel.search_btn.click()
+            self.assertIn("YYYY-MM-DD", panel.feedback_label.text())
+            self.assertEqual(panel.image_table.rowCount(), 3)
+            panel.date_from_input.clear()
+
+            # 选中第 2 行后刷新，选中项不跳回第 1 行
+            panel.image_table.selectRow(1)
+            selected_uid = panel._selected_uid()
+            panel.refresh_all()
+            self.assertEqual(panel._selected_uid(), selected_uid)
+
+            # 文件在但像素解不出 -> "无预览"；文件删掉 -> "缺失"
+            row_of = {
+                panel._rows_cache[i].image.sop_instance_uid: i
+                for i in range(panel.image_table.rowCount())
+            }
+            Path(img2.file_path).write_bytes(b"not a dicom file")
+            panel.refresh_images()
+            self.assertEqual(
+                panel.image_table.item(row_of[img2.sop_instance_uid], 0).text(), "无预览"
+            )
+            Path(img2.file_path).unlink()
+            panel.refresh_images()
+            self.assertEqual(
+                panel.image_table.item(row_of[img2.sop_instance_uid], 0).text(), "缺失"
+            )
+        finally:
+            window.close()
 
     def test_ui_image_browser_panel_and_main_window_wiring(self) -> None:
         data = self._seed_sample_data()

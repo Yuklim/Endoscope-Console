@@ -14,7 +14,10 @@ from PyQt5.QtWidgets import (
 )
 
 from endoscope_console.models.domain import EndoscopicExam
-from endoscope_console.services.image_index_service import ImageIndexService
+from endoscope_console.services.image_index_service import (
+    ConsistencyReport,
+    ImageIndexService,
+)
 from endoscope_console.services.patient_exam_service import PatientExamService
 from endoscope_console.state.session import ExamSession
 from endoscope_console.ui.image_browser_panel import ImageBrowserPanel
@@ -133,6 +136,7 @@ class MainWindow(QMainWindow):
         patient_exam_service: PatientExamService,
         *,
         image_index_service: ImageIndexService | None = None,
+        startup_report: ConsistencyReport | None = None,
     ) -> None:
         super().__init__()
         self._service = patient_exam_service
@@ -189,6 +193,16 @@ class MainWindow(QMainWindow):
         self._session.subscribe(self._on_session_changed)
         self._on_session_changed(self._session.current_exam)
 
+        # 启动自检发现问题时，在索引页提示，并在标签名上加标记，避免技师错过
+        if (
+            startup_report is not None
+            and startup_report.has_issues
+            and self.image_browser_panel is not None
+        ):
+            self.image_browser_panel.show_consistency_report(startup_report, "启动自检")
+            idx = self.tabs.indexOf(self.image_browser_panel)
+            self.tabs.setTabText(idx, "数据库与影像索引 ⚠")
+
     def attach_capture_tab(self, capture_tab: QWidget) -> None:
         """总装入口：成员 A 的 CaptureTab 合入后，一行替换占位页并联动索引刷新。"""
         idx = self.tabs.indexOf(self.capture_tab)
@@ -220,6 +234,7 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, index: int) -> None:
         widget = self.tabs.widget(index)
         if widget is self.image_browser_panel and self.image_browser_panel is not None:
+            self.tabs.setTabText(index, "数据库与影像索引")
             self.image_browser_panel.refresh_all()
         elif widget is self.transfer_tab and hasattr(self.transfer_tab, "refresh_images"):
             self.transfer_tab.refresh_images()

@@ -47,6 +47,7 @@ _STATUS_FILTER_OPTIONS: list[tuple[str, str]] = [
     ("协议层发送成功", ImageStatus.SENT.value),
     ("发送失败", ImageStatus.SEND_FAILED.value),
     ("文件缺失", ImageStatus.FILE_MISSING.value),
+    ("状态待确认", ImageStatus.UNKNOWN.value),
 ]
 
 _STATUS_LABELS: dict[ImageStatus, str] = {
@@ -347,19 +348,35 @@ class ImageBrowserPanel(QWidget):
             self.date_to_input.text().strip(),
         )
 
+    def _selected_uid(self) -> str:
+        selected = self.image_table.selectionModel().selectedRows()
+        if not selected:
+            return ""
+        row_idx = selected[0].row()
+        if 0 <= row_idx < len(self._rows_cache):
+            return self._rows_cache[row_idx].image.sop_instance_uid
+        return ""
+
     def refresh_images(self) -> None:
         patient_kw, exam_id, status, sent, date_from, date_to = self._current_filters()
+        previous_uid = self._selected_uid()
         if exam_id == "__NO_ACTIVE_EXAM__":
-            self._rows_cache = []
+            rows: list[ImageIndexRow] = []
         else:
-            self._rows_cache = self._service.search_images(
-                patient_keyword=patient_kw,
-                exam_id=exam_id,
-                status=status,
-                sent=sent,
-                date_from=date_from,
-                date_to=date_to,
-            )
+            try:
+                rows = self._service.search_images(
+                    patient_keyword=patient_kw,
+                    exam_id=exam_id,
+                    status=status,
+                    sent=sent,
+                    date_from=date_from,
+                    date_to=date_to,
+                )
+            except ValueError as exc:
+                # 日期填错时保留当前列表，只提示，不当作"没有结果"
+                self._show_feedback(f"筛选条件有误：{exc}", "error")
+                return
+        self._rows_cache = rows
 
         self.image_table.blockSignals(True)
         self.image_table.setRowCount(len(self._rows_cache))
@@ -368,12 +385,16 @@ class ImageBrowserPanel(QWidget):
             self.image_table.setRowHeight(idx, 64)
 
             thumb_item = QTableWidgetItem()
-            frame = self._service.load_dicom_rgb(img.file_path)
+            frame = self._service.get_thumbnail(img.file_path)
             if frame is not None:
                 thumb_item.setIcon(QIcon(_thumbnail_to_pixmap(frame, 56)))
-            else:
+            elif not self._service.file_exists_and_readable(img.file_path):
                 thumb_item.setText("缺失")
                 thumb_item.setForeground(QColor("#B91C1C"))
+            else:
+                # 文件在，只是像素解不出来（如压缩格式），不能误报成"缺失"
+                thumb_item.setText("无预览")
+                thumb_item.setForeground(QColor("#64748B"))
             self.image_table.setItem(idx, 0, thumb_item)
 
             self.image_table.setItem(idx, 1, QTableWidgetItem(img.captured_at))
@@ -386,6 +407,8 @@ class ImageBrowserPanel(QWidget):
             status_item = QTableWidgetItem(_STATUS_LABELS.get(img.status, img.status.value))
             if img.status in (ImageStatus.FILE_MISSING, ImageStatus.SEND_FAILED):
                 status_item.setForeground(QColor("#B91C1C"))
+            elif img.status == ImageStatus.UNKNOWN:
+                status_item.setForeground(QColor("#B45309"))
             elif img.status == ImageStatus.SENT:
                 status_item.setForeground(QColor("#166534"))
             self.image_table.setItem(idx, 5, status_item)
@@ -397,7 +420,12 @@ class ImageBrowserPanel(QWidget):
         self.empty_state_label.setVisible(len(self._rows_cache) == 0)
 
         if self._rows_cache:
-            self.image_table.selectRow(0)
+            target_row = 0
+            for i, row_data in enumerate(self._rows_cache):
+                if row_data.image.sop_instance_uid == previous_uid:
+                    target_row = i
+                    break
+            self.image_table.selectRow(target_row)
             self._on_image_selected()
         else:
             self._clear_detail_view()
@@ -467,7 +495,7 @@ class ImageBrowserPanel(QWidget):
         img = detail.index_row.image
         self._selected_file_path = img.file_path
 
-        frame = self._service.load_dicom_rgb(img.file_path) if detail.file_readable else None
+        frame = self._service.get_thumbnail(img.file_path) if detail.file_readable else None
         if frame is not None:
             self.preview_label.setPixmap(_thumbnail_to_pixmap(frame, 156))
         else:
@@ -516,19 +544,27 @@ class ImageBrowserPanel(QWidget):
             self.attempt_table.setItem(i, 4, QTableWidgetItem(a.dicom_status or "-"))
             self.attempt_table.setItem(i, 5, QTableWidgetItem(a.message or a.failure_stage or "-"))
 
+    def show_consistency_report(self, report: ConsistencyReport, title: str = "体检") -> None:
+        """把体检结果显示在提示条上（手动体检和启动自检共用）。"""
+        self._last_consistency_report = report
+        if not report.has_issues:
+            self._show_feedback(f"{title}通过 —— {report.summary_text()}", "success")
+            return
+        notes: list[str] = []
+        if report.missing_reasons:
+            uid, reason = next(iter(report.missing_reasons.items()))
+            notes.append(f"异常示例：…{uid[-12:]}（{reason}）")
+        if report.orphan_files:
+            notes.append(f"孤儿文件示例：{report.orphan_files[0].name}")
+        if report.temp_files:
+            notes.append(f"临时文件示例：{report.temp_files[0].name}")
+        note_text = "；" + "；".join(notes) if notes else ""
+        self._show_feedback(f"{title}发现异常 —— {report.summary_text()}{note_text}", "error")
+
     def run_consistency_check(self) -> ConsistencyReport:
         report = self._service.run_consistency_check(record_audit=True)
-        self._last_consistency_report = report
         self.refresh_all()
-        if report.has_issues:
-            orphan_note = (
-                f"；孤儿文件示例：{report.orphan_files[0].name}"
-                if report.orphan_files
-                else ""
-            )
-            self._show_feedback(f"体检发现异常 —— {report.summary_text()}{orphan_note}", "error")
-        else:
-            self._show_feedback(f"体检通过 —— {report.summary_text()}", "success")
+        self.show_consistency_report(report)
         return report
 
     def export_csv_to(self, output_path: str) -> int:

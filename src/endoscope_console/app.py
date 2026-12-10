@@ -8,7 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from endoscope_console.config import DEFAULT_DB_PATH, DEFAULT_DICOM_DIR
-from endoscope_console.services.image_index_service import ImageIndexService
+from endoscope_console.services.image_index_service import (
+    ConsistencyReport,
+    ImageIndexService,
+)
 from endoscope_console.services.patient_exam_service import PatientExamService
 from endoscope_console.state.session import ExamSession
 from endoscope_console.storage.database import Database
@@ -38,6 +41,8 @@ class AppContext:
     audits: AuditRepository
     patient_exam_service: PatientExamService
     image_index_service: ImageIndexService
+    # 启动自检结果；关闭自检时为 None。主窗口据此提示技师（PRD FR-09：启动时检查孤儿文件并报告）
+    startup_report: ConsistencyReport | None = None
 
 
 def create_app_context(
@@ -70,8 +75,9 @@ def create_app_context(
         audits=audits,
         local_storage=local_storage,
     )
+    startup_report: ConsistencyReport | None = None
     if run_startup_consistency_check:
-        image_index_service.run_consistency_check(record_audit=False)
+        startup_report = image_index_service.run_startup_self_check()
 
     return AppContext(
         db=db,
@@ -85,6 +91,7 @@ def create_app_context(
         audits=audits,
         patient_exam_service=patient_exam_service,
         image_index_service=image_index_service,
+        startup_report=startup_report,
     )
 
 
@@ -113,6 +120,7 @@ def main() -> int:
     window = MainWindow(
         ctx.patient_exam_service,
         image_index_service=ctx.image_index_service,
+        startup_report=ctx.startup_report,
     )
     window.show()
     return app.exec_()
