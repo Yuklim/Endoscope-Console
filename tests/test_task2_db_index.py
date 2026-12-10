@@ -217,6 +217,9 @@ class Task2DbIndexTestCase(unittest.TestCase):
         self.assertEqual(detail.dicom_tags["PatientName"], "陈测试")
         self.assertEqual(detail.dicom_tags["Modality"], "ES")
         self.assertEqual(detail.dicom_tags["Resolution"], "64 x 64")
+        # UID 后附标准名称，技师不用记编号也能核对类型（真机测试 3.12 反馈）
+        self.assertIn("VL Endoscopic Image Storage", detail.dicom_tags["SOPClassUID"])
+        self.assertIn("Explicit VR Little Endian", detail.dicom_tags["TransferSyntaxUID"])
         self.assertEqual(len(detail.transfer_attempts), 1)
 
         thumb = idx_svc.load_dicom_rgb(img3.file_path)

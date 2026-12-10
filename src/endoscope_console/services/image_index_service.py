@@ -98,6 +98,15 @@ def _csv_safe_row(values: list[object]) -> list[object]:
     return safe
 
 
+def _uid_with_name(uid) -> str:
+    """UID 后面附上标准名称，如 ``1.2.840.10008.5.1.4.1.1.77.1.1（VL Endoscopic Image Storage）``。"""
+    if not uid:
+        return "-"
+    text = str(uid)
+    name = getattr(uid, "name", "") or ""
+    return f"{text}（{name}）" if name and name != text else text
+
+
 class ImageIndexService:
     """数据库管理、影像索引查询与文件一致性维护服务。"""
 
@@ -202,12 +211,6 @@ class ImageIndexService:
             import pydicom
 
             ds = pydicom.dcmread(str(file_path), stop_before_pixels=True)
-            ts_uid = (
-                str(ds.file_meta.TransferSyntaxUID)
-                if getattr(ds, "file_meta", None)
-                and getattr(ds.file_meta, "TransferSyntaxUID", None)
-                else "-"
-            )
             rows = getattr(ds, "Rows", "-")
             cols = getattr(ds, "Columns", "-")
             tags = {
@@ -218,8 +221,11 @@ class ImageIndexService:
                 "StudyInstanceUID": str(getattr(ds, "StudyInstanceUID", "-")),
                 "SeriesInstanceUID": str(getattr(ds, "SeriesInstanceUID", "-")),
                 "SOPInstanceUID": str(getattr(ds, "SOPInstanceUID", "-")),
-                "SOPClassUID": str(getattr(ds, "SOPClassUID", "-")),
-                "TransferSyntaxUID": ts_uid,
+                "SOPClassUID": _uid_with_name(getattr(ds, "SOPClassUID", None)),
+                "TransferSyntaxUID": _uid_with_name(
+                    getattr(ds.file_meta, "TransferSyntaxUID", None)
+                    if getattr(ds, "file_meta", None) else None
+                ),
                 "Modality": str(getattr(ds, "Modality", "-")),
                 "Resolution": f"{cols} x {rows}",
                 "PhotometricInterpretation": str(
