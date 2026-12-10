@@ -163,4 +163,13 @@ PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --mode sc_only
 
 # 模拟对端处理失败返回 0x0110（测试失败保留文件与重试）
 PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --mode reject
+
+# 严格校验 Called AE，填错就拒绝关联（测试关联被拒的提示与日志）
+PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --strict-ae
 ```
+
+模拟 PACS 默认把接收端视角的 DICOM 通信日志打印到控制台，并写入 `mock_pacs_logs/`（`--no-log` 关闭）。
+
+### DICOM 通信日志
+
+软件每次 C-ECHO / C-STORE 都会把关联建立或拒绝、上下文协商、请求与响应、状态码和耗时逐行写入 `data/logs/dicom_comm_YYYYMMDD.log`。在「任务三 → DICOM 通信日志」中可按日期或选中图像查看并导出。日志格式与排查方法见 `docs/DICOM一致性声明.md` 第 6 节。

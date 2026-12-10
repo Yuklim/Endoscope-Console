@@ -117,7 +117,41 @@
 
 ---
 
-## 6. 已知限制（评审时需说明）
+## 6. 通信日志（联调与故障排查）
+
+每次 C-ECHO / C-STORE 都逐行记录在 `data/logs/dicom_comm_YYYYMMDD.log`，可在「任务三 → DICOM 通信日志」查看，按日期、按图像筛选并导出。对端联调时请同时提供对端日志对照。
+
+| 记录内容 | 示例 |
+|---|---|
+| 操作开始：双方 AE、对端 IP/端口、SOP Instance UID、SOP Class | `C-STORE start: ENDO_SCU -> MOCK_PACS (127.0.0.1:11112), SOP Instance UID=2.25.…, SOP Class=VL Endoscopic Image Storage` |
+| 提议的上下文 | `Proposed context: VL Endoscopic Image Storage \| Explicit VR Little Endian, Implicit VR Little Endian` |
+| TCP 连接 | `TCP connection established: …` / `TCP connection failed: … unreachable` |
+| 关联结果 | `Association accepted: …` / `Association rejected (by peer): … reason=Called AE title not recognised` |
+| 每个上下文的协商结果 | `Context #1 accepted: … / Explicit VR Little Endian` / `Context #1 rejected: … (Abstract Syntax Not Supported)` |
+| 请求与响应（含耗时） | `Sent C-STORE-RQ: MsgID=1, …` → `Received C-STORE-RSP: status=0x0000 (Success), 7 ms` |
+| 结束 | `Association released` / `Association aborted`，以及一行汇总 `C-STORE finished: result=…, status=…, stage=…, elapsed=… ms` |
+
+每行格式：`日期 时间(毫秒) 级别 [dicom] [操作编号] 内容`，同一次通信的操作编号相同。日志只记 UID、AE Title、IP/端口和状态，**不记患者姓名等资料**。
+
+**按日志判断失败原因：**
+
+| 日志里看到 | 说明 | 处理 |
+|---|---|---|
+| `TCP connection failed` | 网络层就没连上 | 核对 IP/端口，确认对端已启动、防火墙已放行 |
+| `Association rejected … reason=Called AE title not recognised` | 对端不认 Called AE | 核对 Called AE；确认本机 AE / IP 已在对端白名单登记 |
+| `Association rejected … reason=Calling AE title not recognised` | 对端不认本机 AE | 请对端登记 `ENDO_SCU` 和本机 IP |
+| `Context #n rejected: … (Abstract Syntax Not Supported)` | 对端不支持该 SOP Class | 按 3.3 节降级为 Secondary Capture |
+| `Context #n rejected: … (Transfer Syntax(es) Not Supported)` | 对端不接受提议的传输语法 | 与对端确认支持的传输语法 |
+| `Received C-STORE-RSP: status=0xA7xx / 0x0110 / 0xCxxx …` | 关联正常，但对端存储失败 | 按第 4 节状态码处理，查对端日志 |
+| 有 `Sent C-STORE-RQ`，没有 `C-STORE-RSP`，随后 `aborted` | 等待响应时中断 | 结果记为「待确认」，到对端核实是否已收到 |
+
+本软件只作为 SCU 发起 C-ECHO 和 C-STORE，不发起 C-FIND 等查询，因此日志中不会出现查询记录。
+
+模拟接收端 `tools/mock_pacs_scp.py` 按同一格式输出接收端（SCP）视角的日志（控制台 + `mock_pacs_logs/`），可两边对照。
+
+---
+
+## 7. 已知限制（评审时需说明）
 
 1. 未提供 TLS 加密和用户身份验证，只适合课程局域网。
 2. 不支持 Storage Commitment：「协议层发送成功」不等于对端已归档。
@@ -132,14 +166,15 @@
 
 ---
 
-## 7. 自测方式
+## 8. 自测方式
 
 ```bash
-# 三种模式的本地模拟接收端
+# 三种模式的本地模拟接收端（默认同时输出接收端通信日志）
 PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --mode vl_and_sc   # 全部支持
 PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --mode sc_only     # 只支持 Secondary Capture，测降级
 PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --mode reject      # 返回 0x0110，测失败与重试
+PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --strict-ae        # Called AE 不对就拒绝关联
 
 # 自动化测试（含以上三种模式和接收端未启动的情况）
-QT_QPA_PLATFORM=offscreen PYTHONPATH=src .venv/bin/pytest tests/test_task3_transfer.py -v
+QT_QPA_PLATFORM=offscreen PYTHONPATH=src .venv/bin/pytest tests/test_task3_transfer.py tests/test_dicom_comm_log.py -v
 ```
