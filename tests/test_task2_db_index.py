@@ -442,6 +442,48 @@ class Task2DbIndexTestCase(unittest.TestCase):
         finally:
             window.close()
 
+    def test_main_window_wires_real_transfer_tab(self) -> None:
+        from endoscope_console.ui.transfer_tab import TransferTab
+
+        data = self._seed_sample_data()
+        window = MainWindow(
+            self.ctx.patient_exam_service,
+            image_index_service=self.ctx.image_index_service,
+        )
+        try:
+            tab = TransferTab(self.ctx.transfer_service, self.ctx.session)
+            window.attach_transfer_tab(tab)
+            self.assertIs(window.transfer_tab, tab)
+            self.assertEqual(window.tabs.tabText(window.tabs.indexOf(tab)), "任务三：发送到 PACS")
+
+            # 当前检查是 e2（最后创建），未发送图像 1 张；采集保存信号到来后发送页随之刷新
+            self.assertEqual(tab.image_table.rowCount(), 1)
+            self.ctx.session.set_active_exam(data["e1"], auto_confirm=True)
+            self.assertEqual(tab.image_table.rowCount(), 1)  # e1 只有 img2 未发送
+            dummy_capture = _DummyCaptureTab()
+            window.attach_capture_tab(dummy_capture)
+            self.ctx.images.update_status(
+                data["img1"].sop_instance_uid, ImageStatus.SAVED, sent=False  # type: ignore[union-attr]
+            )
+            dummy_capture.image_saved.emit(data["img1"].sop_instance_uid)  # type: ignore[union-attr]
+            self.assertEqual(tab.image_table.rowCount(), 2)
+
+            # 发送进行中不允许关闭主窗口
+            window.show()
+            tab._worker = object()  # type: ignore[assignment]  # 模拟后台线程在跑
+            from PyQt5.QtWidgets import QMessageBox
+
+            original_warning = QMessageBox.warning
+            QMessageBox.warning = staticmethod(lambda *a, **k: QMessageBox.Ok)  # type: ignore[assignment]
+            try:
+                self.assertFalse(window.close())
+                self.assertTrue(window.isVisible())
+            finally:
+                QMessageBox.warning = original_warning  # type: ignore[assignment]
+                tab._worker = None
+        finally:
+            window.close()
+
     def test_ui_image_browser_panel_and_main_window_wiring(self) -> None:
         data = self._seed_sample_data()
         img2: ImageInstance = data["img2"]  # type: ignore[assignment]

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from PyQt5.QtGui import QCloseEvent
 from PyQt5.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QStatusBar,
     QTabWidget,
@@ -224,6 +226,18 @@ class MainWindow(QMainWindow):
             self.tabs.insertTab(idx, self.transfer_tab, "任务三：发送到 PACS")
         if hasattr(transfer_tab, "transfer_completed"):
             transfer_tab.transfer_completed.connect(self._on_external_data_changed)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 (Qt 命名)
+        # 发送线程还在跑时关闭窗口会中断 C-STORE，结果变成"待确认"，所以先拦下
+        if getattr(self.transfer_tab, "is_busy", False):
+            QMessageBox.warning(
+                self,
+                "正在发送",
+                "图像正在发送到 PACS，请等待完成，或先点「停止」并等当前这张发完后再关闭。",
+            )
+            event.ignore()
+            return
+        super().closeEvent(event)
 
     def _on_external_data_changed(self, *_: object) -> None:
         if self.image_browser_panel is not None:
