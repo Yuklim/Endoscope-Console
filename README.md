@@ -6,6 +6,15 @@
 
 ---
 
+## 结课汇报与演示
+
+- [系统技术报告](docs/技术报告.md)覆盖临床操作场景、数据链路、图像处理、UID、DICOM、传输与测试。
+- [28 页汇报与答辩手册](docs/汇报与答辩手册.md)提供分工、逐页讲解、源码定位、36 个问答和现场演示脚本。
+- [PPT 素材目录](docs/答辩素材/README.md)包含 14 张技术图的 SVG 与高清 PNG、7 张模拟界面截图和回环计时表。
+- [定时发送与自动重试](docs/PACS定时发送与演示.md)介绍启用方式与故障处理。[隔离复测脚本](tools/report_demo.py)使用临时数据库、模拟摄像头及本机模拟 PACS。
+
+当前界面分为患者与检查、影像采集、影像浏览和发送到 PACS。定时发送首次默认关闭，启用后只自动处理新保存的影像。早期计划和接口文档保留开发时的描述，现状以本分支实现和技术报告为准。
+
 ## 目录结构
 
 ```text
@@ -54,7 +63,7 @@ Endoscope-Console/
 ### 1. 开工前必读文档顺序（Agent 先读再写代码）
 
 1. `docs/团队分工与开发计划.md`：确认本人的角色（成员 A / B / C）、专属分支、专属文件和验收清单。
-2. `docs/接口与数据契约.md`：确认已冻结的 `EndoscopicExam`、SQLite 6 张表结构与 DICOM 标签映射。
+2. `docs/接口与数据契约.md`：确认已冻结的 `EndoscopicExam`、最初 6 张业务表与 DICOM 标签映射。定时发送新增的两张表和触发器见 [schema.sql](src/endoscope_console/storage/schema.sql)。
 3. `PRD-内窥镜采集Console.md` 与 `openspec/changes/define-endoscope-acquisition-requirements/specs/`：核对正反向验收要求与文案红线。
 4. （仅成员 A 必读）`HD-WebCam-使用说明与设备信息.md`：必须按设备名 `HD WebCam` + VID `0x04F2` / PID `0xB63F` 识别，固定 `392×392@30fps`，禁止写死索引 `0`。
 
@@ -74,7 +83,7 @@ Endoscope-Console/
   - 成员 C：`TransferTab(transfer_service, session, parent=None)`，继承 `QWidget`，发射 `transfer_completed = pyqtSignal(str)`，并提供 `refresh_images()` 方法。
 - **状态与文案红线**：
   - 任务二采集前必须调用 `session.require_confirmed_exam()`，确认前不得落盘或写库；落盘必须走 `LocalStorage.write_atomic()`，入库初始 `sent = 0`。
-  - 任务三仅在对端返回 `0x0000` 或 `0xB000` 时调用 `ImageRepository.mark_sent()` 置 `sent = 1`，界面文案必须使用 `config.PROTOCOL_SUCCESS_MESSAGE`（「协议层发送成功，不代表医院业务系统已完成归档」）；失败/超时保持 `sent = 0` 且不删本地文件；重试只新增 `transfer_attempts` 记录。
+  - 任务三仅在对端返回 `0x0000` 或项目识别的 `0xB000～0xBFFF` 警告时调用 `ImageRepository.mark_sent()` 置 `sent = 1`，界面文案必须使用 `config.PROTOCOL_SUCCESS_MESSAGE`（「协议层发送成功，不代表医院业务系统已完成归档」）；失败/超时保持 `sent = 0` 且不删本地文件；重试只新增 `transfer_attempts` 记录。
   - 网络发送必须放到 `QThread` 中，避免阻塞 PyQt5 主线程。
 - **跨平台与测试规范**：
   - 所有新建 `.py` 文件顶部加上 `from __future__ import annotations`。
@@ -183,4 +192,4 @@ PYTHONPATH=src .venv/bin/python tools/mock_pacs_scp.py --strict-ae
 
 ### DICOM 通信日志
 
-软件每次 C-ECHO / C-STORE 都会把关联建立或拒绝、上下文协商、请求与响应、状态码和耗时逐行写入 `data/logs/dicom_comm_YYYYMMDD.log`。在「任务三 → DICOM 通信日志」中可按日期或选中图像查看并导出。日志格式与排查方法见 `docs/DICOM一致性声明.md` 第 6 节。
+软件每次 C-ECHO / C-STORE 都会把关联建立或拒绝、上下文协商、请求与响应、状态码和耗时逐行写入 `data/logs/dicom_comm_YYYYMMDD.log`。在「发送到 PACS → DICOM 通信日志」中可按日期或选中图像查看并导出。日志格式与排查方法见 `docs/DICOM一致性声明.md` 第 6 节。
