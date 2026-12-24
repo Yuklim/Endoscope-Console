@@ -27,3 +27,8 @@ camera_check_output/
 fallback_sc/
 raw_cache/
 mock_pacs_logs/
+
+# PyInstaller 打包输出
+/build/
+/dist/
+错误日志.txt

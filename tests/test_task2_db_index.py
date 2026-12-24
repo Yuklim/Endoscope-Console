@@ -63,6 +63,23 @@ class Task2DbIndexTestCase(unittest.TestCase):
         self.adapter.disconnect()
         self.tmpdir.cleanup()
 
+    def test_portable_paths_and_legacy_absolute_paths(self) -> None:
+        self._seed_sample_data()
+        with self.ctx.db.connect() as conn:
+            paths = [r[0] for r in conn.execute("SELECT file_path FROM images")]
+            self.assertTrue(all(path.startswith("dicom/") for path in paths))
+        moved = self.root / "迁移"
+        moved.mkdir()
+        self.db_path.rename(moved / self.db_path.name)
+        self.dicom_dir.rename(moved / "dicom")
+        ctx = create_app_context(db_path=moved / self.db_path.name, dicom_dir=moved / "dicom")
+        self.assertFalse(ctx.startup_report.has_issues)
+        with ctx.db.connect() as conn:
+            conn.execute("UPDATE images SET file_path=? WHERE file_path=?",
+                         (str(moved / paths[0]), paths[0]))
+        self.assertEqual(ctx.images.list_all_file_paths(), {str(moved / p) for p in paths})
+        self.assertFalse(ctx.image_index_service.run_consistency_check().has_issues)
+
     def _seed_sample_data(self) -> dict[str, object]:
         """写入 2 名患者、2 次检查、3 张真实 DICOM 图像（分别处于 SAVED/SENT/SEND_FAILED）。"""
         svc = self.ctx.patient_exam_service

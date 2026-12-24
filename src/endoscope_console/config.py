@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
+import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
 
+
+def _project_root() -> Path:
+    """运行时数据的根目录。
+
+    源码运行时是仓库根目录；PyInstaller 打包后 ``__file__`` 指向解压出的内部目录，
+    数据不能写在那里，所以改用 exe 所在的文件夹（data/ 就在 exe 旁边，和源码版布局一致）。
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parents[2]
+
+
 # 项目根目录与默认运行时目录
-PROJECT_ROOT = Path(__file__).resolve().parents[2]
+PROJECT_ROOT = _project_root()
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
 DEFAULT_DB_PATH = DEFAULT_DATA_DIR / "endoscope_console.db"
 DEFAULT_DICOM_DIR = DEFAULT_DATA_DIR / "dicom"

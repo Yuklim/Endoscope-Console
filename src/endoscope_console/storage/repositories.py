@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 
 from endoscope_console.config import (
     format_exam_id,
@@ -368,6 +369,19 @@ class ImageRepository:
 
     def __init__(self, db: Database) -> None:
         self._db = db
+        self._data_dir = db.db_path.absolute().parent
+
+    def _stored_path(self, value: str) -> str:
+        """库内路径随数据库迁移，外部目录保留绝对路径。"""
+        path = Path(value).absolute()
+        try:
+            return path.relative_to(self._data_dir).as_posix()
+        except ValueError:
+            return str(path)
+
+    def _local_path(self, value: str) -> str:
+        # pathlib 拼接绝对路径时会保留原路径，兼容旧数据库。
+        return str(self._data_dir / value)
 
     def next_instance_number(self, exam_id: str) -> int:
         with self._db.connect() as conn:
@@ -407,8 +421,8 @@ class ImageRepository:
                     image.instance_number,
                     image.sop_class_uid,
                     image.transfer_syntax_uid,
-                    image.file_path,
-                    image.raw_image_path,
+                    self._stored_path(image.file_path),
+                    self._stored_path(image.raw_image_path) if image.raw_image_path else image.raw_image_path,
                     image.brightness,
                     image.contrast,
                     image.captured_at,
@@ -450,7 +464,7 @@ class ImageRepository:
     def list_all_file_paths(self) -> set[str]:
         with self._db.connect() as conn:
             rows = conn.execute("SELECT file_path FROM images").fetchall()
-        return {str(r["file_path"]) for r in rows}
+        return {self._local_path(r["file_path"]) for r in rows}
 
     def list_all(self) -> list[ImageInstance]:
         with self._db.connect() as conn:
@@ -633,8 +647,7 @@ class ImageRepository:
         """仅在协议层收到 0x0000 或 0xB000 时调用，置 sent=1 且 status=SENT。"""
         self.update_status(sop_instance_uid, ImageStatus.SENT, sent=True)
 
-    @staticmethod
-    def _row_to_model(row: sqlite3.Row) -> ImageInstance:
+    def _row_to_model(self, row: sqlite3.Row) -> ImageInstance:
         return ImageInstance(
             sop_instance_uid=row["sop_instance_uid"],
             exam_id=row["exam_id"],
@@ -643,8 +656,8 @@ class ImageRepository:
             instance_number=int(row["instance_number"]),
             sop_class_uid=row["sop_class_uid"],
             transfer_syntax_uid=row["transfer_syntax_uid"],
-            file_path=row["file_path"],
-            raw_image_path=row["raw_image_path"],
+            file_path=self._local_path(row["file_path"]),
+            raw_image_path=self._local_path(row["raw_image_path"]) if row["raw_image_path"] else row["raw_image_path"],
             brightness=int(row["brightness"]),
             contrast=int(row["contrast"]),
             captured_at=row["captured_at"],
@@ -653,10 +666,9 @@ class ImageRepository:
             sent=bool(row["sent"]),
         )
 
-    @classmethod
-    def _row_to_index_row(cls, row: sqlite3.Row) -> ImageIndexRow:
+    def _row_to_index_row(self, row: sqlite3.Row) -> ImageIndexRow:
         return ImageIndexRow(
-            image=cls._row_to_model(row),
+            image=self._row_to_model(row),
             patient_name=row["patient_name"],
             patient_sex=row["patient_sex"],
             patient_birth_date=row["patient_birth_date"],

@@ -161,6 +161,17 @@ def main() -> int:
     window.attach_capture_tab(CaptureTab(ctx.capture_service, ctx.session))
     window.attach_transfer_tab(TransferTab(ctx.transfer_service, ctx.session))
     window.show()
+    smoke_seconds = os.environ.get("ENDOSCOPE_SMOKE_TEST_SECONDS")
+    if smoke_seconds:
+        # 打包冒烟测试：主窗口能完整建出来、事件循环能跑起来，就按时自动退出（返回 0）。
+        # 这几个库在业务代码里是用到时才导入的，窗口打开不代表它们被打进了包，这里显式导入一遍
+        import importlib
+
+        from PyQt5.QtCore import QTimer
+
+        for name in ("cv2", "numpy", "pydicom", "pynetdicom"):
+            importlib.import_module(name)
+        QTimer.singleShot(int(float(smoke_seconds) * 1000), app.quit)
     return app.exec_()
 
 
