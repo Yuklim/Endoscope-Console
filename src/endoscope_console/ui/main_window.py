@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QCloseEvent
 from PyQt5.QtWidgets import (
     QHBoxLayout,
@@ -49,86 +50,24 @@ class CapturePlaceholderTab(QWidget):
         layout.setContentsMargins(24, 24, 24, 24)
         layout.setSpacing(12)
 
-        title = QLabel("任务二：内窥镜设备连接、实时预览与 DICOM 存图（下一步实现）")
-        title.setStyleSheet("font-size: 16px; font-weight: 700; color: #102A43;")
-        layout.addWidget(title)
-
-        self.gate_banner = QLabel()
-        self.gate_banner.setWordWrap(True)
-        layout.addWidget(self.gate_banner)
-
         self.active_exam_detail = QLabel()
-        self.active_exam_detail.setWordWrap(True)
-        self.active_exam_detail.setStyleSheet(
-            "background-color: #FFFFFF; border: 1px solid #D9E2EC; "
-            "border-radius: 6px; padding: 12px;"
-        )
+        self.capture_demo_btn = QPushButton("开始采集")
+        back = QPushButton("返回患者与检查")
+        back.clicked.connect(on_back_to_task1)
         layout.addWidget(self.active_exam_detail)
-
-        row = QHBoxLayout()
-        self.capture_demo_btn = QPushButton("开始采集（需先确认上下文）")
-        self.capture_demo_btn.setProperty("role", "primary")
-        self.back_btn = QPushButton("← 返回任务一录入/确认上下文")
-        self.back_btn.clicked.connect(on_back_to_task1)
-        row.addWidget(self.capture_demo_btn)
-        row.addWidget(self.back_btn)
-        row.addStretch(1)
-        layout.addLayout(row)
-        layout.addStretch(1)
-
+        layout.addWidget(self.capture_demo_btn)
+        layout.addWidget(back)
+        layout.addStretch()
         self._session.subscribe(self.refresh_state)
         self.refresh_state(self._session.current_exam)
 
     def refresh_state(self, endo_exam: EndoscopicExam | None) -> None:
-        if endo_exam is None:
-            self.gate_banner.setText("采集已锁定：请先在任务一中创建或选择检查。")
-            self.gate_banner.setStyleSheet(CONTEXT_BANNER_EMPTY)
-            self.active_exam_detail.setText("当前内存对象：None")
-            self.capture_demo_btn.setEnabled(False)
-            self.capture_demo_btn.setText("开始采集（未选择检查）")
-            return
-
-        if not endo_exam.confirmed:
-            self.gate_banner.setText(
-                "采集已锁定：检测到内存中有 EndoscopicExam，但尚未经技师确认。"
-            )
-            self.gate_banner.setStyleSheet(CONTEXT_BANNER_PENDING)
-            self.capture_demo_btn.setEnabled(False)
-            self.capture_demo_btn.setText("开始采集（等待确认上下文）")
-        else:
-            self.gate_banner.setText(
-                "采集上下文已确认！任务二已读取到内存中的 EndoscopicExam，可直接进入采集与编码。"
-            )
-            self.gate_banner.setStyleSheet(CONTEXT_BANNER_CONFIRMED)
-            self.capture_demo_btn.setEnabled(True)
-            self.capture_demo_btn.setText("采集上下文已就绪（待接入任务二设备流）")
-
-        self.active_exam_detail.setText(
-            f"读取到的内存对象：EndoscopicExam @ {hex(id(endo_exam))}\n"
-            f"患者：{endo_exam.patient_name}（{endo_exam.patient_id}）\n"
-            f"检查 ID：{endo_exam.exam_id} | 时间：{endo_exam.exam_datetime}\n"
-            f"Study Instance UID：{endo_exam.study_instance_uid}\n"
-            f"检查类型：{endo_exam.exam_type or '-'} | 部位：{endo_exam.body_part or '-'} | 技师：{endo_exam.operator_name or '-'}"
-        )
+        self.active_exam_detail.setText(endo_exam.summary_text() if endo_exam else "未选择检查")
+        self.capture_demo_btn.setEnabled(self._session.is_confirmed)
 
 
 class TransferPlaceholderTab(QWidget):
-    """任务三发送到 PACS 衔接占位页。"""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        title = QLabel("任务三：DICOM 图像清单与 PACS 发送（C-STORE，后续实现）")
-        title.setStyleSheet("font-size: 16px; font-weight: 700; color: #102A43;")
-        desc = QLabel(
-            "本页面将从 SQLite images 表读取已保存图像，提供接收端配置、C-ECHO 连通测试、"
-            "逐张 C-STORE 发送、协议层状态展示与失败重试（仅成功时置 sent=1）。"
-        )
-        desc.setWordWrap(True)
-        layout.addWidget(title)
-        layout.addWidget(desc)
-        layout.addStretch(1)
+    """启动时预留发送页位置。"""
 
 
 class MainWindow(QMainWindow):
@@ -146,7 +85,7 @@ class MainWindow(QMainWindow):
         self._session = patient_exam_service.session
         self._image_index_service = image_index_service
 
-        self.setWindowTitle("内窥镜采集 Console（课程项目 A）")
+        self.setWindowTitle("内窥镜采集工作站")
         self.resize(1320, 800)
         self.setStyleSheet(APP_STYLESHEET)
 
@@ -159,6 +98,7 @@ class MainWindow(QMainWindow):
         # 顶部常驻采集上下文栏（PRD FR-03）
         self.top_context_bar = QLabel()
         self.top_context_bar.setWordWrap(True)
+        self.top_context_bar.setTextFormat(Qt.PlainText)
         main_layout.addWidget(self.top_context_bar)
 
         # 主工作区标签页
@@ -174,11 +114,11 @@ class MainWindow(QMainWindow):
         )
         self.transfer_tab: QWidget = TransferPlaceholderTab(self)
 
-        self.tabs.addTab(self.patient_exam_tab, "任务一：患者与检查录入")
-        self.tabs.addTab(self.capture_tab, "任务二：采集与存图")
+        self.tabs.addTab(self.patient_exam_tab, "患者与检查")
+        self.tabs.addTab(self.capture_tab, "影像采集")
         if self.image_browser_panel is not None:
-            self.tabs.addTab(self.image_browser_panel, "数据库与影像索引")
-        self.tabs.addTab(self.transfer_tab, "任务三：发送到 PACS")
+            self.tabs.addTab(self.image_browser_panel, "影像浏览")
+        self.tabs.addTab(self.transfer_tab, "发送到 PACS")
         main_layout.addWidget(self.tabs, stretch=1)
 
         self.patient_exam_tab.proceed_to_capture_requested.connect(
@@ -191,6 +131,8 @@ class MainWindow(QMainWindow):
         status_bar.showMessage(
             "课程教学原型（非临床诊断软件，不宣称医疗器械注册；演示请使用虚构患者资料）"
         )
+        self.pacs_status = QLabel()
+        status_bar.addPermanentWidget(self.pacs_status)
         self.setStatusBar(status_bar)
 
         self._session.subscribe(self._on_session_changed)
@@ -205,7 +147,7 @@ class MainWindow(QMainWindow):
         ):
             self.image_browser_panel.show_consistency_report(startup_report, "启动自检")
             idx = self.tabs.indexOf(self.image_browser_panel)
-            self.tabs.setTabText(idx, "数据库与影像索引 ⚠")
+            self.tabs.setTabText(idx, "影像浏览 ⚠")
 
     def _retire_placeholder(self, placeholder: QWidget) -> None:
         """删除被替换的占位页前，先取消它对当前检查的监听。
@@ -225,7 +167,7 @@ class MainWindow(QMainWindow):
             self.tabs.removeTab(idx)
             self._retire_placeholder(self.capture_tab)
             self.capture_tab = capture_tab
-            self.tabs.insertTab(idx, self.capture_tab, "任务二：采集与存图")
+            self.tabs.insertTab(idx, self.capture_tab, "影像采集")
             polish_combo_boxes(capture_tab)
         if hasattr(capture_tab, "image_saved"):
             capture_tab.image_saved.connect(self._on_external_data_changed)
@@ -237,10 +179,21 @@ class MainWindow(QMainWindow):
             self.tabs.removeTab(idx)
             self._retire_placeholder(self.transfer_tab)
             self.transfer_tab = transfer_tab
-            self.tabs.insertTab(idx, self.transfer_tab, "任务三：发送到 PACS")
+            self.tabs.insertTab(idx, self.transfer_tab, "发送到 PACS")
             polish_combo_boxes(transfer_tab)
         if hasattr(transfer_tab, "transfer_completed"):
             transfer_tab.transfer_completed.connect(self._on_external_data_changed)
+
+        if hasattr(transfer_tab, "schedule_status"):
+            transfer_tab.schedule_status.connect(self.pacs_status.setText)
+            if transfer_tab.schedule_timer.isActive():
+                self.pacs_status.setText(transfer_tab.schedule_btn.text())
+            transfer_tab.scheduled_batch_finished.connect(self._scheduled_refresh)
+
+    def _scheduled_refresh(self) -> None:
+        # 采集时不重建隐藏的影像表，切换到影像浏览时会自动读最新数据。
+        if self.image_browser_panel is not None and self.image_browser_panel.isVisible():
+            self.image_browser_panel.refresh_all()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 (Qt 命名)
         # 发送线程还在跑时关闭窗口会中断 C-STORE，结果变成"待确认"，所以先拦下
@@ -248,10 +201,12 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(
                 self,
                 "正在发送",
-                "图像正在发送到 PACS，请等待完成，或先点「停止」并等当前这张发完后再关闭。",
+                "图像正在发送到 PACS，请等待完成，或先点「停止本批」并等当前这张发完后再关闭。",
             )
             event.ignore()
             return
+        if hasattr(self.transfer_tab, "schedule_timer"):
+            self.transfer_tab.schedule_timer.stop()
         # 子页面的 closeEvent 不会随主窗口关闭触发，这里显式停掉预览线程并释放摄像头
         shutdown = getattr(self.capture_tab, "shutdown", None)
         if callable(shutdown):
@@ -267,7 +222,7 @@ class MainWindow(QMainWindow):
     def _on_tab_changed(self, index: int) -> None:
         widget = self.tabs.widget(index)
         if widget is self.image_browser_panel and self.image_browser_panel is not None:
-            self.tabs.setTabText(index, "数据库与影像索引")
+            self.tabs.setTabText(index, "影像浏览")
             self.image_browser_panel.refresh_all()
         elif widget is self.transfer_tab and hasattr(self.transfer_tab, "refresh_images"):
             self.transfer_tab.refresh_images()
@@ -275,16 +230,22 @@ class MainWindow(QMainWindow):
     def _on_session_changed(self, endo_exam: EndoscopicExam | None) -> None:
         if endo_exam is None:
             self.top_context_bar.setText(
-                "当前采集上下文：未选择患者与检查 —— 请先在「任务一」建档并创建检查"
+                "未选择检查　请先选择患者，再新建或打开检查"
             )
             self.top_context_bar.setStyleSheet(CONTEXT_BANNER_EMPTY)
-        elif not endo_exam.confirmed:
+            return
+        summary = (
+            f"{endo_exam.patient_name}（{endo_exam.patient_id}）　"
+            f"{endo_exam.exam_type or '未填类型'}　{endo_exam.exam_id}　"
+            f"{endo_exam.exam_datetime.replace('T', ' ')}"
+        )
+        if not endo_exam.confirmed:
             self.top_context_bar.setText(
-                f"当前采集上下文：{endo_exam.summary_text()} —— 尚未确认，禁止采集"
+                f"待核对　{summary}"
             )
             self.top_context_bar.setStyleSheet(CONTEXT_BANNER_PENDING)
         else:
             self.top_context_bar.setText(
-                f"当前采集上下文：{endo_exam.summary_text()} —— 已锁定归属，可进行采集"
+                f"已核对　{summary}"
             )
             self.top_context_bar.setStyleSheet(CONTEXT_BANNER_CONFIRMED)

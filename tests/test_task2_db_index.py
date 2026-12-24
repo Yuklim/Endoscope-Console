@@ -474,7 +474,7 @@ class Task2DbIndexTestCase(unittest.TestCase):
             tab = TransferTab(self.ctx.transfer_service, self.ctx.session)
             window.attach_transfer_tab(tab)
             self.assertIs(window.transfer_tab, tab)
-            self.assertEqual(window.tabs.tabText(window.tabs.indexOf(tab)), "任务三：发送到 PACS")
+            self.assertEqual(window.tabs.tabText(window.tabs.indexOf(tab)), "发送到 PACS")
 
             # 当前检查是 e2（最后创建），未发送图像 1 张；采集保存信号到来后发送页随之刷新
             self.assertEqual(tab.image_table.rowCount(), 1)

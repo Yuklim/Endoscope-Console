@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import sqlite3
 import sys
 from datetime import date
 from pathlib import Path
 from typing import Callable
 
-from PyQt5.QtCore import QCoreApplication, Qt, pyqtSignal
+from PyQt5.QtCore import QCoreApplication, QTimer, Qt, pyqtSignal
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QSpinBox,
     QFileDialog,
     QFormLayout,
     QGroupBox,
@@ -50,7 +54,7 @@ from endoscope_console.ui.styles import FEEDBACK_ERROR, FEEDBACK_INFO, FEEDBACK_
 _STATUS_TEXT: dict[ImageStatus, str] = {
     ImageStatus.SAVED: "已本地保存",
     ImageStatus.SENDING: "发送中",
-    ImageStatus.SENT: "协议层发送成功",
+    ImageStatus.SENT: "发送成功",
     ImageStatus.SEND_FAILED: "发送失败",
     ImageStatus.UNKNOWN: "状态待确认",
     ImageStatus.FILE_MISSING: "文件缺失",
@@ -58,7 +62,7 @@ _STATUS_TEXT: dict[ImageStatus, str] = {
 
 _RESULT_TEXT: dict[TransferResult, str] = {
     TransferResult.SENDING: "发送中",
-    TransferResult.SUCCESS: "协议层成功",
+    TransferResult.SUCCESS: "成功",
     TransferResult.WARNING: "成功（带警告）",
     TransferResult.FAILED: "失败",
     TransferResult.UNKNOWN: "待确认",
@@ -73,6 +77,8 @@ COMM_LOG_TAB_INDEX = 1
 class TransferTab(QWidget):
     """任务三：发送到 PACS（成员 C）。"""
 
+    schedule_status = pyqtSignal(str)
+    scheduled_batch_finished = pyqtSignal()
     transfer_completed = pyqtSignal(str)  # 每张图像一次发送尝试结束后发射 sop_instance_uid
 
     def __init__(
@@ -91,9 +97,16 @@ class TransferTab(QWidget):
         # 导出路径选择可替换（自动化测试里不弹文件对话框）；参数为建议的文件路径
         self.choose_comm_log_path: Callable[[str], str] = self._choose_comm_log_path
 
+        self.schedule_timer = QTimer(self)
+        self.schedule_timer.timeout.connect(self._scheduled_tick)
+        self._scheduled_running = False
+        self._refresh_pending = False
+        self._dialog_open = False
+        self._schedule_id = None
         self._build_ui()
         self._connect_signals()
         self._load_config_into_form()
+        self._restore_schedule()
         self._session.subscribe(self._on_session_changed)
         self.refresh_images()
         self.refresh_comm_log()
@@ -105,7 +118,7 @@ class TransferTab(QWidget):
         root.setContentsMargins(12, 12, 12, 12)
         root.setSpacing(10)
 
-        config_box = QGroupBox("接收端配置（FR-11）与连通测试（FR-15）")
+        config_box = QGroupBox("PACS 连接设置")
         config_layout = QVBoxLayout(config_box)
         form_row = QHBoxLayout()
         form = QFormLayout()
@@ -134,10 +147,20 @@ class TransferTab(QWidget):
 
         self.target_label = QLabel()
         self.target_label.setWordWrap(True)
-        config_layout.addWidget(self.target_label)
+        target_row = QHBoxLayout()
+        target_row.addWidget(self.target_label, stretch=1)
+        self.settings_btn = QPushButton("连接设置")
+        self.settings_btn.setCheckable(True)
+        self.settings_btn.toggled.connect(config_box.setVisible)
+        config_box.hide()
+        self.schedule_btn = QPushButton()
+        self.schedule_btn.clicked.connect(self._edit_schedule)
+        target_row.addWidget(self.schedule_btn)
+        target_row.addWidget(self.settings_btn)
+        root.addLayout(target_row)
         root.addWidget(config_box)
 
-        self.feedback_label = QLabel("提示：先保存接收端配置并测试连通，再勾选图像发送。")
+        self.feedback_label = QLabel("请核对接收端和患者信息，勾选影像后发送。")
         self.feedback_label.setWordWrap(True)
         self.feedback_label.setStyleSheet(FEEDBACK_INFO)
         root.addWidget(self.feedback_label)
@@ -156,7 +179,7 @@ class TransferTab(QWidget):
         root.addWidget(splitter, stretch=1)
 
     def _build_image_list(self) -> QGroupBox:
-        box = QGroupBox("图像清单（FR-12 单张发送 / FR-16 批量发送）")
+        box = QGroupBox("选择影像")
         layout = QVBoxLayout(box)
 
         bar = QHBoxLayout()
@@ -168,7 +191,7 @@ class TransferTab(QWidget):
         self.send_selected_btn = QPushButton("发送勾选图像")
         self.send_selected_btn.setProperty("role", "primary")
         self.retry_failed_btn = QPushButton("重试失败 / 待确认")
-        self.stop_btn = QPushButton("停止")
+        self.stop_btn = QPushButton("停止本批")
         self.stop_btn.setEnabled(False)
         bar.addWidget(self.only_current_exam_cb)
         bar.addWidget(self.only_unsent_cb)
@@ -190,7 +213,7 @@ class TransferTab(QWidget):
 
         self.image_table = QTableWidget(0, 8)
         self.image_table.setHorizontalHeaderLabels(
-            ["发送", "采集时间", "患者", "检查 ID", "SOP Instance UID", "状态", "已发", "最近结果"]
+            ["发送", "采集时间", "患者", "检查 ID", "SOP Instance UID", "状态", "图号", "最近结果"]
         )
         self.image_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.image_table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -198,12 +221,13 @@ class TransferTab(QWidget):
         self.image_table.verticalHeader().setVisible(False)
         header = self.image_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        self.image_table.setColumnHidden(4, True)  # 保留完整 UID 用于选中与刷新
         layout.addWidget(self.image_table, stretch=1)
         return box
 
     def _build_history(self) -> QGroupBox:
-        box = QGroupBox("选中图像的发送历史（FR-13，重试只新增记录）")
+        box = QGroupBox("所选影像的发送记录")
         layout = QVBoxLayout(box)
         self.result_label = QLabel("")
         self.result_label.setWordWrap(True)
@@ -216,6 +240,13 @@ class TransferTab(QWidget):
         self.history_table.verticalHeader().setVisible(False)
         self.history_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.history_table.horizontalHeader().setSectionResizeMode(7, QHeaderView.Stretch)
+        details_btn = QCheckBox("显示技术详情")
+        layout.addWidget(details_btn)
+        for column in (0, 4, 6):
+            self.history_table.setColumnHidden(column, True)
+            details_btn.toggled.connect(
+                lambda visible, col=column: self.history_table.setColumnHidden(col, not visible)
+            )
         layout.addWidget(self.history_table)
         return box
 
@@ -251,7 +282,7 @@ class TransferTab(QWidget):
         # 等宽字体要写在样式表里：全局样式表的 font-family 会盖过 setFont
         mono = "Consolas" if sys.platform.startswith("win") else ("Menlo" if sys.platform == "darwin" else "monospace")
         self.comm_log_view.setStyleSheet(f'font-family: "{mono}"; font-size: 12px;')
-        self.comm_log_view.setMinimumHeight(200)
+        self.comm_log_view.setMinimumHeight(76)
         self.comm_log_view.setPlaceholderText("还没有通信记录：测试连通或发送图像后，这里会逐步显示每次 DICOM 通信的过程。")
         layout.addWidget(self.comm_log_view, stretch=1)
 
@@ -348,6 +379,7 @@ class TransferTab(QWidget):
 
     def _set_busy(self, busy: bool) -> None:
         for btn in (
+            self.schedule_btn,
             self.save_config_btn,
             self.echo_btn,
             self.send_selected_btn,
@@ -358,6 +390,8 @@ class TransferTab(QWidget):
         self.stop_btn.setEnabled(busy)
 
     def _start(self, job: TransferJob, on_done: Callable[[object], None]) -> None:
+        if self.is_busy:
+            return
         worker = TransferWorker(job, self)
         worker.progress.connect(self._on_progress)
         worker.job_finished.connect(lambda result: self._finish_worker(worker, on_done, result))
@@ -368,6 +402,7 @@ class TransferTab(QWidget):
 
     def _finish_worker(self, worker: TransferWorker, on_done, result: object) -> None:
         worker.wait()
+        worker.deleteLater()
         if self._worker is worker:
             self._worker = None
             self._set_busy(False)
@@ -375,9 +410,14 @@ class TransferTab(QWidget):
 
     def _fail_worker(self, worker: TransferWorker, message: str) -> None:
         worker.wait()
+        worker.deleteLater()
         if self._worker is worker:
             self._worker = None
             self._set_busy(False)
+        if self._scheduled_running:
+            self._scheduled_running = False
+            self.schedule_status.emit("PACS 定时发送异常，请检查发送记录")
+            self.progress_label.clear()
         self._show_feedback(f"后台任务异常：{message}", "error")
         self.refresh_images()
 
@@ -386,6 +426,102 @@ class TransferTab(QWidget):
         while self._worker is not None:
             self._worker.wait()
             QCoreApplication.processEvents()
+
+    def _restore_schedule(self) -> None:
+        self.schedule_timer.stop()
+        schedule = self._service.schedule()
+        self._schedule_id = None
+        if schedule:
+            self._schedule_id, seconds = schedule
+            self.schedule_timer.start(seconds * 1000)
+            self.schedule_btn.setText(f"定时发送 · 每 {seconds} 秒")
+            self._show_feedback("新保存的影像将自动发送。下方清单可用于手动补发。")
+        else:
+            self.schedule_btn.setText("定时发送 · 已关闭")
+        self.schedule_status.emit(self.schedule_btn.text() if schedule else "")
+        if self.isVisible():
+            self.refresh_images()
+
+    def _edit_schedule(self) -> None:
+        config = self._service.get_config()
+        if not config:
+            self.settings_btn.setChecked(True)
+            self._show_feedback("请先保存接收端，再启用定时发送。", "error")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("定时发送")
+        form = QFormLayout(dialog)
+        target = QLabel(config.target_summary)
+        target.setTextFormat(Qt.PlainText)
+        form.addRow("已保存的接收端", target)
+        enabled = QCheckBox("自动发送所有检查中新保存的影像")
+        enabled.setChecked(self.schedule_timer.isActive())
+        form.addRow(enabled)
+        interval = QSpinBox()
+        interval.setRange(5, 3600)
+        interval.setSuffix(" 秒")
+        interval.setValue(self.schedule_timer.interval() // 1000 or 30)
+        interval.setEnabled(enabled.isChecked())
+        enabled.toggled.connect(interval.setEnabled)
+        form.addRow("发送间隔", interval)
+        form.addRow(QLabel(
+            "仅在软件运行时发送，重启后继续。列表筛选不影响队列。\n"
+            "关闭或重新保存接收端会取消排队，影像仍保存在本地。\n"
+            "连接失败将在下一轮自动重试。结果不明时请核对接收端。"
+        ))
+        buttons = QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText("保存")
+        buttons.button(QDialogButtonBox.Cancel).setText("取消")
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        form.addRow(buttons)
+        self._dialog_open = True
+        try:
+            if dialog.exec_() == QDialog.Accepted:
+                self._service.set_schedule(config.config_id, interval.value() if enabled.isChecked() else 0)
+                self._restore_schedule()
+                if not enabled.isChecked():
+                    self._show_feedback("定时发送已关闭，未发送的影像可手动发送。")
+        except (ValueError, sqlite3.Error) as exc:
+            self._show_feedback(f"定时设置保存失败：{exc}", "error")
+        finally:
+            self._dialog_open = False
+            dialog.deleteLater()
+
+    def _scheduled_tick(self) -> None:
+        if self.is_busy or self._dialog_open or not self.schedule_timer.isActive():
+            return
+        config_id = self._schedule_id
+        self._scheduled_running = True
+        self._start(
+            lambda report, stop: self._service.send_scheduled(config_id, report, stop),
+            self._scheduled_done,
+        )
+
+    def _scheduled_done(self, summary: BatchSummary) -> None:
+        self._scheduled_running = False
+        self.progress_label.clear()
+        if not summary.results:
+            if self._refresh_pending:
+                self.refresh_images()
+            return
+        retrying = any(r.retry_pending for r in summary.results)
+        issues = any(not r.retry_pending and r.result != TransferResult.SUCCESS for r in summary.results)
+        message = "PACS 定时发送　" + summary.summary_text()
+        if retrying:
+            message = f"PACS 连接失败，将在下轮自动重试。本批已成功 {summary.success_count} 张"
+        if issues:
+            message += "。请核对异常记录。"
+        if summary.cancelled:
+            message = "本批已停止，剩余影像将在下一周期继续发送。"
+        self.schedule_status.emit(message)
+        level = "info" if retrying else "success"
+        self._show_feedback(message, "error" if issues else level)
+        if self.isVisible():
+            self.refresh_images()
+            if self.bottom_tabs.currentIndex() == COMM_LOG_TAB_INDEX:
+                self.refresh_comm_log()
+        self.scheduled_batch_finished.emit()
 
     # ---------- 配置与连通 ----------
 
@@ -401,16 +537,27 @@ class TransferTab(QWidget):
     def _update_target_label(self) -> None:
         config = self._service.get_config()
         if config is None:
-            self.target_label.setText("当前发送目标：未配置 —— 禁止发送")
+            self.target_label.setText("尚未配置接收端，请打开连接设置。")
             self.target_label.setStyleSheet(FEEDBACK_ERROR)
         else:
             self.target_label.setText(
-                f"当前发送目标：{config.host}:{config.port} / Called AE={config.called_ae_title}"
-                f"（本机 Calling AE={config.calling_ae_title}）"
+                f"接收端：{config.called_ae_title}（{config.host}:{config.port}）"
             )
             self.target_label.setStyleSheet(FEEDBACK_INFO)
 
     def _on_save_config(self) -> None:
+        if self.schedule_timer.isActive():
+            self._dialog_open = True
+            try:
+                answer = QMessageBox.question(
+                    self, "重新保存接收端",
+                    "保存后会关闭定时发送并取消排队，未发送影像仍在本地。继续保存吗？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+                )
+            finally:
+                self._dialog_open = False
+            if answer != QMessageBox.Yes:
+                return
         try:
             self._service.save_config(
                 host=self.host_input.text(),
@@ -422,7 +569,8 @@ class TransferTab(QWidget):
             self._show_feedback(f"配置未保存：{exc}", "error")
             return
         self._update_target_label()
-        self._show_feedback("接收端配置已保存。建议先点「测试连通」确认对端可达。", "success")
+        self._restore_schedule()
+        self._show_feedback("接收端已保存。定时发送已关闭，如需自动发送请重新设置。", "success")
 
     def _on_echo(self) -> None:
         if self._service.get_config() is None:
@@ -435,6 +583,8 @@ class TransferTab(QWidget):
         assert isinstance(outcome, EchoOutcome)
         self._show_feedback(outcome.message, "success" if outcome.success else "error")
         self.refresh_comm_log()
+        if self._refresh_pending:
+            self.refresh_images()
 
     # ---------- 图像清单 ----------
 
@@ -445,7 +595,9 @@ class TransferTab(QWidget):
     def refresh_images(self) -> None:
         """重新读取图像清单（主窗口在采集入库或切换检查时调用）。"""
         if self.is_busy:
-            return  # 发送中不重建表格，结束后会再刷新
+            self._refresh_pending = True
+            return
+        self._refresh_pending = False
         previous_uid = self._selected_uid()
         checked = set(self._checked_uids())
         exam_id = ""
@@ -471,19 +623,23 @@ class TransferTab(QWidget):
             check_item.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             check_item.setCheckState(Qt.Checked if img.sop_instance_uid in checked else Qt.Unchecked)
             self.image_table.setItem(i, 0, check_item)
-            self.image_table.setItem(i, 1, QTableWidgetItem(img.captured_at))
+            self.image_table.setItem(i, 1, QTableWidgetItem(img.captured_at.replace("T", " ")))
             self.image_table.setItem(i, 2, QTableWidgetItem(f"{row.patient_name} ({img.patient_id})"))
             self.image_table.setItem(i, 3, QTableWidgetItem(img.exam_id))
             self.image_table.setItem(i, 4, QTableWidgetItem(img.sop_instance_uid))
-            status_item = QTableWidgetItem(_STATUS_TEXT.get(img.status, img.status.value))
-            if img.status in (ImageStatus.SEND_FAILED, ImageStatus.FILE_MISSING):
+            status_item = QTableWidgetItem(
+                "等待自动重试" if row.retry_pending else _STATUS_TEXT.get(img.status, img.status.value)
+            )
+            if row.retry_pending:
+                status_item.setForeground(QColor("#B45309"))
+            elif img.status in (ImageStatus.SEND_FAILED, ImageStatus.FILE_MISSING):
                 status_item.setForeground(QColor("#B91C1C"))
             elif img.status == ImageStatus.UNKNOWN:
                 status_item.setForeground(QColor("#B45309"))
             elif img.status == ImageStatus.SENT:
                 status_item.setForeground(QColor("#166534"))
             self.image_table.setItem(i, 5, status_item)
-            self.image_table.setItem(i, 6, QTableWidgetItem("是" if img.sent else "否"))
+            self.image_table.setItem(i, 6, QTableWidgetItem(str(img.instance_number)))
             last = row.last_transfer_result
             last_text = _RESULT_TEXT.get(TransferResult(last), last) if last else "-"
             self.image_table.setItem(i, 7, QTableWidgetItem(last_text))
@@ -578,8 +734,10 @@ class TransferTab(QWidget):
 
     def _on_progress(self, done: int, total: int, result: object) -> None:
         assert isinstance(result, SendResult)
-        self.progress_label.setText(f"已处理 {done}/{total}：…{result.sop_instance_uid[-12:]} {result.message}")
-        if not result.blocked:
+        self.progress_label.setText(f"已处理 {done}/{total} 张")
+        if self._scheduled_running:
+            self.schedule_status.emit(f"PACS 后台发送　{done}/{total}")
+        elif not result.blocked:
             self.transfer_completed.emit(result.sop_instance_uid)
 
     def _on_batch_done(self, summary: object) -> None:
@@ -598,7 +756,12 @@ class TransferTab(QWidget):
         self.refresh_comm_log()
 
         candidates = summary.fallback_candidates
-        if candidates and self.confirm_fallback(len(candidates)):
+        self._dialog_open = True
+        try:
+            confirmed = candidates and self.confirm_fallback(len(candidates))
+        finally:
+            self._dialog_open = False
+        if confirmed:
             self.progress_label.setText(f"正在用 Secondary Capture 重新发送 {len(candidates)} 张……")
             self._start(lambda report, should_stop: self._run_fallback(candidates, report, should_stop), self._on_fallback_done)
 
@@ -646,4 +809,4 @@ class TransferTab(QWidget):
     def _on_stop(self) -> None:
         if self._worker is not None:
             self._worker.request_stop()
-            self._show_feedback("已请求停止：当前这张发完后不再继续。", "info")
+            self._show_feedback("已请求停止本批，当前影像将继续发送。", "info")

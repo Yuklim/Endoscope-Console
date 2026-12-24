@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import os
 import tempfile
 import unittest
@@ -116,10 +115,10 @@ class Task1PatientExamTestCase(unittest.TestCase):
         self.assertEqual(mem_exam.operator_name, "李技师")
         self.assertFalse(mem_exam.confirmed)
 
-        # 右侧 JSON 视图与内存对象一致
-        parsed_json = json.loads(tab.memory_json_view.toPlainText())
-        self.assertEqual(parsed_json["patient"]["name"], "王虚构")
-        self.assertEqual(parsed_json["exam"]["exam_type"], "电子胃镜")
+        self.assertEqual(tab.review_fields["姓名"].text(), "王虚构")
+        self.assertEqual(tab.review_fields["检查类型"].text(), "电子胃镜")
+        self.assertEqual(tab.review_fields["检查部位"].text(), "胃")
+        self.assertEqual(tab.review_fields["出生日期"].text(), "1985-10-20")
 
         # 未确认上下文前，任务二采集仍锁定
         self.assertFalse(capture_tab.capture_demo_btn.isEnabled())
@@ -131,7 +130,7 @@ class Task1PatientExamTestCase(unittest.TestCase):
         self.assertTrue(capture_tab.capture_demo_btn.isEnabled())
         self.assertIn("王虚构", self.window.top_context_bar.text())
         self.assertIn(mem_exam.exam_id, capture_tab.active_exam_detail.text())
-        self.assertIn(hex(id(mem_exam)), capture_tab.active_exam_detail.text())
+        self.assertNotIn(hex(id(mem_exam)), capture_tab.active_exam_detail.text())
 
         # 切回任务一新建第二次检查：内存对象切换并自动重置为待确认
         tab.exam_type_combo.setCurrentText("电子肠镜")
@@ -144,6 +143,23 @@ class Task1PatientExamTestCase(unittest.TestCase):
         self.assertEqual(new_exam.exam_type, "电子肠镜")
         self.assertFalse(new_exam.confirmed)
         self.assertFalse(capture_tab.capture_demo_btn.isEnabled())
+
+
+    def test_patient_switch_and_clear_lock_capture(self):
+        tab = self.window.patient_exam_tab
+        for name in ("模拟甲", "模拟乙"):
+            tab.name_input.setText(name)
+            tab.create_patient_btn.click()
+            self.assertIsNone(self.ctx.session.current_exam)
+            self.assertFalse(tab.goto_capture_btn.isEnabled())
+            tab.body_part_combo.setCurrentText("胃")
+            tab.create_exam_btn.click()
+            tab.confirm_context_btn.click()
+            self.assertTrue(self.ctx.session.is_confirmed)
+            self.assertEqual(self.ctx.session.current_exam.body_part, "STOMACH")
+        tab.clear_patient_btn.click()
+        self.assertIsNone(self.ctx.session.current_exam)
+        self.assertFalse(tab.goto_capture_btn.isEnabled())
 
 
 if __name__ == "__main__":

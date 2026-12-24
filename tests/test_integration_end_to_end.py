@@ -19,8 +19,9 @@ from endoscope_console.app import configure_qt_plugin_path, create_app_context
 configure_qt_plugin_path()
 
 import pydicom
-from PyQt5.QtCore import QEvent
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtCore import QEvent, QTimer
+from PyQt5.QtWidgets import QApplication, QCheckBox, QSpinBox
+from PyQt5.QtTest import QTest
 
 from endoscope_console.dicom.contract import SECONDARY_CAPTURE_IMAGE_STORAGE
 from endoscope_console.ui.capture_tab import CaptureTab
@@ -99,6 +100,64 @@ class EndToEndIntegrationTestCase(unittest.TestCase):
         tab.called_ae_input.setText("MOCK_PACS")
         tab.save_config_btn.click()
 
+    def test_uid_hierarchy_across_captures_and_exams(self) -> None:
+        svc = self.ctx.patient_exam_service
+        patient = svc.create_patient(name="模拟患者")
+        def capture():
+            uid = self._capture_one()
+            ds = pydicom.dcmread(self.ctx.images.get(uid).file_path)
+            self.assertEqual(ds.SOPInstanceUID, uid)
+            self.assertEqual(ds.file_meta.MediaStorageSOPInstanceUID, uid)
+            self.assertEqual(ds.file_meta.MediaStorageSOPClassUID, ds.SOPClassUID)
+            return ds
+
+        svc.create_exam_and_activate(patient_id=patient.patient_id)
+        svc.confirm_current_context()
+        first, second = capture(), capture()
+        self.assertEqual(first.StudyInstanceUID, second.StudyInstanceUID)
+        self.assertEqual(first.SeriesInstanceUID, second.SeriesInstanceUID)
+        self.assertEqual(first.SOPClassUID, second.SOPClassUID)
+        self.assertNotEqual(first.SOPInstanceUID, second.SOPInstanceUID)
+        svc.create_exam_and_activate(patient_id=patient.patient_id)
+        svc.confirm_current_context()
+        third = capture()
+        self.assertNotEqual(first.StudyInstanceUID, third.StudyInstanceUID)
+        self.assertNotEqual(first.SeriesInstanceUID, third.SeriesInstanceUID)
+
+    def test_scheduled_send_from_capture_page_to_mock_pacs(self):
+        svc = self.ctx.patient_exam_service
+        patient = svc.create_patient(name="定时测试")
+        exam = svc.create_exam_and_activate(patient_id=patient.patient_id)
+        svc.confirm_current_context()
+        port, out = self._start_pacs("vl_and_sc")
+        self._configure_receiver(port)
+        tab = self.transfer_tab
+
+        def enable():
+            dialog = QApplication.activeModalWidget()
+            dialog.findChild(QCheckBox).setChecked(True)
+            dialog.findChild(QSpinBox).setValue(5)
+            dialog.accept()
+
+        QTimer.singleShot(0, enable)
+        tab.schedule_btn.click()
+        self.assertEqual(tab.schedule_timer.interval(), 5000)
+        self.window.tabs.setCurrentWidget(self.capture_tab)
+        uid = self._capture_one()
+        self.ctx.session.clear()
+        self.assertEqual(tab.image_table.rowCount(), 0)
+        # 缩短测试等待，实际触发 Qt 定时器和后台网络线程。
+        tab.schedule_timer.start(50)
+        QTest.qWait(120)
+        tab.schedule_timer.stop()
+        tab.wait_for_idle()
+        self.assertTrue(self.ctx.images.get(uid).sent)
+        self.assertEqual(len(tab._service.list_attempts(uid)), 1)
+        self.assertIs(self.window.tabs.currentWidget(), self.capture_tab)
+        self.assertIn("1 成功", self.window.pacs_status.text())
+        received = out / patient.patient_id / exam.study_instance_uid / f"{uid}.dcm"
+        self.assertEqual(str(pydicom.dcmread(received).SOPInstanceUID), uid)
+
     def test_register_capture_index_and_send(self) -> None:
         svc = self.ctx.patient_exam_service
         patient = svc.create_patient(name="全链路患者", sex="M", birth_date="19850506")
@@ -118,6 +177,8 @@ class EndToEndIntegrationTestCase(unittest.TestCase):
         panel = self.window.image_browser_panel
         assert panel is not None
         self.assertEqual(panel.image_table.rowCount(), 1)
+        self.assertTrue(panel.image_table.isColumnHidden(4))
+        self.assertTrue(self.transfer_tab.image_table.isColumnHidden(4))
         self.assertEqual(panel.image_table.item(0, 4).text(), uid)
         self.assertEqual(self.transfer_tab.image_table.rowCount(), 1)
         image = self.ctx.images.get(uid)
@@ -136,7 +197,7 @@ class EndToEndIntegrationTestCase(unittest.TestCase):
         ds = pydicom.dcmread(str(received))
         self.assertEqual(str(ds.PatientName), "全链路患者")
         self.assertEqual(ds.PixelData, pydicom.dcmread(image.file_path).PixelData)
-        self.assertIn("已发送(sent=1): 1", panel.stats_label.text())  # transfer_completed -> 索引页刷新
+        self.assertIn("已发送: 1", panel.stats_label.text())  # transfer_completed -> 索引页刷新
 
         # 一致性体检：采集原图、降级文件都不在 DICOM 目录，不应报孤儿
         self.assertFalse(self.ctx.image_index_service.run_consistency_check().has_issues)
@@ -161,6 +222,8 @@ class EndToEndIntegrationTestCase(unittest.TestCase):
         self.assertEqual(len(received), 1)
         ds = pydicom.dcmread(str(received[0]))
         self.assertEqual(str(ds.SOPClassUID), SECONDARY_CAPTURE_IMAGE_STORAGE)
+        self.assertNotEqual(ds.SOPInstanceUID, uid)
+        self.assertEqual(ds.StudyInstanceUID, exam.study_instance_uid)
         # 采集模块写的 PNG 原图经解码重编码后，像素与原 VL 文件完全一致
         self.assertEqual(ds.PixelData, pydicom.dcmread(image.file_path).PixelData)
 
@@ -182,9 +245,9 @@ class EndToEndIntegrationTestCase(unittest.TestCase):
         svc = self.ctx.patient_exam_service
         patient = svc.create_patient(name="占位页回归", sex="F", birth_date="20010101")
         svc.create_exam_and_activate(patient_id=patient.patient_id, exam_type="电子胃镜", body_part="STOMACH")
-        self.assertIn("尚未确认", self.window.top_context_bar.text())
+        self.assertIn("待核对", self.window.top_context_bar.text())
         svc.confirm_current_context()
-        self.assertIn("已锁定归属", self.window.top_context_bar.text())
+        self.assertIn("已核对", self.window.top_context_bar.text())
 
         tab = self.capture_tab
         tab.device_combo.setCurrentIndex(tab.device_combo.findData("mock"))

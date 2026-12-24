@@ -48,6 +48,7 @@ class ImageIndexRow:
     attempt_count: int = 0
     last_transfer_result: str = ""
     last_transfer_time: str = ""
+    retry_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -546,7 +547,10 @@ class ImageRepository:
                     WHERE ta.sop_instance_uid = i.sop_instance_uid
                     ORDER BY ta.attempt_id DESC
                     LIMIT 1
-                ), '') AS last_transfer_time
+                ), '') AS last_transfer_time,
+                (i.status='SEND_FAILED' AND EXISTS (
+                    SELECT 1 FROM auto_transfer_queue q WHERE q.sop_instance_uid=i.sop_instance_uid
+                )) AS retry_pending
             FROM images i
             JOIN exams e ON e.exam_id = i.exam_id
             JOIN patients p ON p.patient_id = i.patient_id
@@ -587,7 +591,10 @@ class ImageRepository:
                     WHERE ta.sop_instance_uid = i.sop_instance_uid
                     ORDER BY ta.attempt_id DESC
                     LIMIT 1
-                ), '') AS last_transfer_time
+                ), '') AS last_transfer_time,
+                (i.status='SEND_FAILED' AND EXISTS (
+                    SELECT 1 FROM auto_transfer_queue q WHERE q.sop_instance_uid=i.sop_instance_uid
+                )) AS retry_pending
             FROM images i
             JOIN exams e ON e.exam_id = i.exam_id
             JOIN patients p ON p.patient_id = i.patient_id
@@ -680,6 +687,7 @@ class ImageRepository:
             attempt_count=int(row["attempt_count"]),
             last_transfer_result=str(row["last_transfer_result"]),
             last_transfer_time=str(row["last_transfer_time"]),
+            retry_pending=bool(row["retry_pending"]),
         )
 
 
@@ -694,6 +702,8 @@ class TransferConfigRepository:
         config.is_active = True
         config.updated_at = now_iso()
         with self._db.connect() as conn:
+            # 重新保存接收端后需重新启用，不能将旧队列投递到新地址。
+            conn.execute("DELETE FROM auto_transfer_schedule")
             conn.execute("UPDATE transfer_configs SET is_active = 0 WHERE is_active = 1")
             cur = conn.execute(
                 """
@@ -712,6 +722,41 @@ class TransferConfigRepository:
             )
             config.config_id = int(cur.lastrowid)
         return config
+
+    def schedule(self) -> tuple[int, int] | None:
+        with self._db.connect() as conn:
+            row = conn.execute(
+                "SELECT config_id, interval_seconds FROM auto_transfer_schedule "
+                "JOIN transfer_configs USING(config_id) WHERE is_active=1"
+            ).fetchone()
+        return (row[0], row[1]) if row else None
+
+    def set_schedule(self, config_id: int, seconds: int) -> None:
+        with self._db.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not conn.execute(
+                "SELECT 1 FROM transfer_configs WHERE config_id=? AND is_active=1",
+                (config_id,),
+            ).fetchone():
+                raise ValueError("接收端已变更，请重新核对。")
+            if seconds:
+                conn.execute(
+                    "INSERT INTO auto_transfer_schedule VALUES (?, ?) "
+                    "ON CONFLICT(config_id) DO UPDATE SET interval_seconds=excluded.interval_seconds",
+                    (config_id, seconds),
+                )
+            else:
+                conn.execute("DELETE FROM auto_transfer_schedule WHERE config_id=?", (config_id,))
+
+    def scheduled_uids(self, config_id: int) -> list[str]:
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT q.sop_instance_uid FROM auto_transfer_queue q "
+                "JOIN images i USING(sop_instance_uid) JOIN transfer_configs c USING(config_id) "
+                "WHERE q.config_id=? AND c.is_active=1 AND i.sent=0 AND i.status IN ('SAVED','SEND_FAILED') "
+                "ORDER BY (i.status='SEND_FAILED') DESC, q.rowid LIMIT 20", (config_id,)
+            ).fetchall()
+        return [row[0] for row in rows]
 
     def get_active(self) -> TransferConfig | None:
         with self._db.connect() as conn:
@@ -738,8 +783,19 @@ class TransferAttemptRepository:
     def __init__(self, db: Database) -> None:
         self._db = db
 
-    def create(self, attempt: TransferAttempt) -> TransferAttempt:
+    def create(self, attempt: TransferAttempt, *, scheduled: bool = False) -> TransferAttempt | None:
         with self._db.connect() as conn:
+            if scheduled:
+                # 锁只覆盖检查和写入尝试记录，不覆盖网络操作。
+                conn.execute("BEGIN IMMEDIATE")
+                pending = conn.execute(
+                    "SELECT 1 FROM auto_transfer_queue q JOIN images i USING(sop_instance_uid) "
+                    "JOIN transfer_configs c USING(config_id) WHERE q.sop_instance_uid=? "
+                    "AND q.config_id=? AND c.is_active=1 AND i.sent=0 AND i.status IN ('SAVED','SEND_FAILED')",
+                    (attempt.sop_instance_uid, attempt.config_id),
+                ).fetchone()
+                if not pending:
+                    return None
             cur = conn.execute(
                 """
                 INSERT INTO transfer_attempts (
@@ -777,7 +833,9 @@ class TransferAttemptRepository:
         failure_stage: str = "",
         transfer_syntax_uid: str = "",
         message: str = "",
-    ) -> None:
+        retry_connection: bool = False,
+    ) -> bool:
+        """记录结果，返回是否已在同一事务内安排下一轮重试。"""
         finished_at = now_iso()
         with self._db.connect() as conn:
             conn.execute(
@@ -797,6 +855,26 @@ class TransferAttemptRepository:
                     attempt_id,
                 ),
             )
+            if not retry_connection:
+                return False
+            # 仅恢复本次投递的原目标，不扫描或补发其他历史失败记录。
+            conn.execute(
+                "UPDATE images SET status='SEND_FAILED' WHERE status='SENDING' AND sent=0 "
+                "AND sop_instance_uid=(SELECT sop_instance_uid FROM transfer_attempts WHERE attempt_id=?)",
+                (attempt_id,),
+            )
+            queued = conn.execute(
+                """
+                INSERT OR IGNORE INTO auto_transfer_queue(sop_instance_uid, config_id)
+                SELECT a.sop_instance_uid, a.config_id FROM transfer_attempts a
+                JOIN auto_transfer_schedule s ON s.config_id=a.config_id
+                JOIN transfer_configs c ON c.config_id=a.config_id
+                JOIN images i ON i.sop_instance_uid=a.sop_instance_uid
+                WHERE a.attempt_id=? AND c.is_active=1 AND i.sent=0 AND i.status='SEND_FAILED'
+                """,
+                (attempt_id,),
+            )
+            return queued.rowcount == 1
 
     def list_by_image(self, sop_instance_uid: str) -> list[TransferAttempt]:
         with self._db.connect() as conn:

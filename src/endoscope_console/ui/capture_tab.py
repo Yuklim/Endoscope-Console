@@ -125,7 +125,7 @@ class _CaptureConfirmDialog(QDialog):
         layout.addWidget(preview)
 
         buttons = QDialogButtonBox()
-        buttons.addButton("确认保存为 DICOM", QDialogButtonBox.AcceptRole)
+        buttons.addButton("确认保存", QDialogButtonBox.AcceptRole)
         buttons.addButton("放弃", QDialogButtonBox.RejectRole)
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
@@ -176,7 +176,7 @@ class CaptureTab(QWidget):
         root.setSpacing(10)
 
         self.feedback_label = QLabel(
-            "提示：请先在任务一确认采集上下文，然后选择设备连接并采集。"
+            "请选择设备并连接，预览正常后即可拍照。"
         )
         self.feedback_label.setStyleSheet(FEEDBACK_INFO)
         self.feedback_label.setWordWrap(True)
@@ -189,14 +189,14 @@ class CaptureTab(QWidget):
         root.addLayout(columns, stretch=1)
 
     def _build_device_column(self) -> QGroupBox:
-        box = QGroupBox("1. 设备连接、实时预览与状态（FR-04 / FR-05）")
+        box = QGroupBox("实时预览")
         layout = QVBoxLayout(box)
         layout.setSpacing(8)
 
         device_row = QHBoxLayout()
         self.device_combo = QComboBox()
-        self.device_combo.addItem("Mock 内窥镜（无硬件调试）", "mock")
-        self.device_combo.addItem("HD WebCam（真实 UVC 设备，自动匹配）", "uvc")
+        self.device_combo.addItem("模拟内窥镜（演示）", "mock")
+        self.device_combo.addItem("内窥镜摄像头（HD WebCam）", "uvc")
         self.connect_btn = QPushButton("连接设备")
         self.connect_btn.setProperty("role", "primary")
         self.disconnect_btn = QPushButton("断开")
@@ -210,10 +210,6 @@ class CaptureTab(QWidget):
         self.status_label.setStyleSheet(FEEDBACK_INFO)
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
-
-        self.fps_label = QLabel("帧率：-- fps")
-        self.fps_label.setStyleSheet("font-weight: 600;")
-        layout.addWidget(self.fps_label)
 
         self.preview_label = QLabel("预览画面（未连接）")
         self.preview_label.setAlignment(Qt.AlignCenter)
@@ -231,7 +227,7 @@ class CaptureTab(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        adjust_box = QGroupBox("2. 亮度/对比度调参（预览与保存像素一致，FR-06）")
+        adjust_box = QGroupBox("画面调节")
         adjust_layout = QVBoxLayout(adjust_box)
         adjust_layout.setSpacing(6)
 
@@ -251,11 +247,11 @@ class CaptureTab(QWidget):
 
         layout.addWidget(adjust_box)
 
-        capture_box = QGroupBox("3. 采集与保存（FR-07 / FR-08 / FR-09）")
+        capture_box = QGroupBox("拍照与保存")
         capture_layout = QVBoxLayout(capture_box)
         capture_layout.setSpacing(8)
 
-        capture_hint = QLabel("拍照后进入确认弹窗：确认即原子落盘为 DICOM 并入库，放弃则不落盘。")
+        capture_hint = QLabel("拍照后请检查画面，确认后保存至本次检查。")
         capture_hint.setWordWrap(True)
         capture_layout.addWidget(capture_hint)
 
@@ -360,7 +356,8 @@ class CaptureTab(QWidget):
 
         self._adapter = adapter
         self._current_device = device
-        self._set_status(f"已连接：{device.name}（{device.width}×{device.height}@{device.fps}fps）", "ok")
+        self._set_status(f"已连接：{self.device_combo.currentText()}", "ok")
+        self.device_combo.setToolTip(f"{device.name}（{device.width}×{device.height}@{device.fps}fps）")
         self._show_feedback("设备已连接，开始实时预览。", "success")
         self._start_preview()
         self._update_button_states()
@@ -379,8 +376,9 @@ class CaptureTab(QWidget):
 
     def _on_disconnect_clicked(self) -> None:
         self._release_device()
+        self.device_combo.setToolTip("")
         self._set_status("已断开", "info")
-        self.fps_label.setText("帧率：-- fps")
+        self.status_label.setToolTip("")
         self.preview_label.clear()
         self.preview_label.setText("预览画面（未连接）")
         self._show_feedback("设备已断开。", "info")
@@ -446,7 +444,7 @@ class CaptureTab(QWidget):
         self.preview_label.clear()
         self.preview_label.setText("⚠ 无视频信号，预览已停止\n请检查内窥镜连接后重新点「连接设备」")
         self._set_status(message, "error")
-        self.fps_label.setText("帧率：-- fps")
+        self.status_label.setToolTip("")
         self._show_feedback(message, "error")
         self._update_button_states()
 
@@ -454,7 +452,7 @@ class CaptureTab(QWidget):
         elapsed = time.monotonic() - self._fps_start
         if elapsed >= 1.0:
             fps = self._frame_count / elapsed
-            self.fps_label.setText(f"帧率：{fps:.1f} fps")
+            self.status_label.setToolTip(f"实时帧率：{fps:.1f} fps")
             self._frame_count = 0
             self._fps_start = time.monotonic()
 
@@ -497,12 +495,12 @@ class CaptureTab(QWidget):
                 self._show_feedback(f"保存失败：{exc}", "error")
                 return
             self._show_feedback(
-                f"已保存 DICOM（SOP Instance UID：{image.sop_instance_uid}）", "success"
+                f"影像已保存至检查 {image.exam_id}。", "success"
             )
             self.image_saved.emit(image.sop_instance_uid)
         else:
             self._capture_service.discard_capture(pending)
-            self._show_feedback("已放弃本次采集，未落盘未入库。", "info")
+            self._show_feedback("已放弃本张影像，未保存。", "info")
 
     def _prompt_confirm(
         self, pending: PendingCapture, brightness: int, contrast: int
@@ -533,6 +531,7 @@ class CaptureTab(QWidget):
         self.connect_btn.setEnabled(self._adapter is None)
         self.disconnect_btn.setEnabled(self._adapter is not None)
         self.capture_btn.setEnabled(has_frame and self._session.is_confirmed)
+        self.capture_btn.setText("拍照" if self._session.is_confirmed else "请先核对患者与检查")
         # 无有效帧时禁用调参（PRD FR-06）
         self.brightness_slider.setEnabled(has_frame)
         self.contrast_slider.setEnabled(has_frame)

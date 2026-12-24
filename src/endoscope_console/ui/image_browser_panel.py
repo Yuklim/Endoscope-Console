@@ -42,9 +42,9 @@ from endoscope_console.ui.styles import (
 
 _STATUS_FILTER_OPTIONS: list[tuple[str, str]] = [
     ("全部状态", "ALL"),
-    ("未发送 (sent=0)", "UNSENT"),
+    ("未发送", "UNSENT"),
     ("已本地保存", ImageStatus.SAVED.value),
-    ("协议层发送成功", ImageStatus.SENT.value),
+    ("发送成功", ImageStatus.SENT.value),
     ("发送失败", ImageStatus.SEND_FAILED.value),
     ("文件缺失", ImageStatus.FILE_MISSING.value),
     ("状态待确认", ImageStatus.UNKNOWN.value),
@@ -57,7 +57,7 @@ _STATUS_LABELS: dict[ImageStatus, str] = {
     ImageStatus.SAVE_FAILED: "保存失败",
     ImageStatus.SAVED: "已本地保存",
     ImageStatus.SENDING: "发送中",
-    ImageStatus.SENT: "协议层发送成功",
+    ImageStatus.SENT: "发送成功",
     ImageStatus.SEND_FAILED: "发送失败",
     ImageStatus.UNKNOWN: "状态待确认",
     ImageStatus.FILE_MISSING: "文件缺失",
@@ -108,32 +108,28 @@ class ImageBrowserPanel(QWidget):
         # 顶部统计与维护操作栏
         top_bar = QHBoxLayout()
         top_bar.setSpacing(8)
-        self.stats_label = QLabel("数据库统计加载中...")
+        self.stats_label = QLabel("正在加载影像…")
         self.stats_label.setStyleSheet(
             "background-color: #FFFFFF; border: 1px solid #D9E2EC; "
             "border-radius: 6px; padding: 7px 12px; font-weight: 600; color: #102A43;"
         )
-        self.check_consistency_btn = QPushButton("文件一致性体检")
-        self.check_consistency_btn.setProperty("role", "primary")
+        self.check_consistency_btn = QPushButton("检查文件")
         self.export_csv_btn = QPushButton("导出传输记录 CSV")
         self.refresh_btn = QPushButton("刷新")
 
         top_bar.addWidget(self.stats_label, stretch=1)
-        top_bar.addWidget(self.check_consistency_btn)
-        top_bar.addWidget(self.export_csv_btn)
         top_bar.addWidget(self.refresh_btn)
         root.addLayout(top_bar)
 
         # 提示条
-        self.feedback_label = QLabel(
-            "提示：支持按患者、检查、日期和状态检索已保存的 DICOM 影像索引；点击行可核对标签与发送历史。"
-        )
+        self.feedback_label = QLabel()
+        self.feedback_label.hide()
         self.feedback_label.setStyleSheet(FEEDBACK_INFO)
         self.feedback_label.setWordWrap(True)
         root.addWidget(self.feedback_label)
 
         # 筛选条件栏
-        filter_box = QGroupBox("检索与筛选条件（FR-10 / FR-17）")
+        filter_box = QGroupBox("筛选影像")
         filter_row = QHBoxLayout(filter_box)
         filter_row.setSpacing(8)
 
@@ -175,12 +171,11 @@ class ImageBrowserPanel(QWidget):
         splitter = QSplitter(Qt.Horizontal)
         splitter.addWidget(self._build_left_index_pane())
         splitter.addWidget(self._build_right_detail_pane())
-        splitter.setStretchFactor(0, 6)
-        splitter.setStretchFactor(1, 4)
+        splitter.setSizes([730, 510])
         root.addWidget(splitter, stretch=1)
 
     def _build_left_index_pane(self) -> QGroupBox:
-        box = QGroupBox("影像索引列表")
+        box = QGroupBox("影像列表")
         layout = QVBoxLayout(box)
         layout.setSpacing(6)
 
@@ -196,7 +191,7 @@ class ImageBrowserPanel(QWidget):
 
         self.image_table = QTableWidget(0, 8)
         self.image_table.setHorizontalHeaderLabels(
-            ["缩略图", "采集时间", "患者", "检查 ID", "SOP Instance UID", "状态", "已发", "尝试"]
+            ["缩略图", "采集时间", "患者", "检查 ID", "SOP Instance UID", "状态", "图号", "尝试"]
         )
         self.image_table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.image_table.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -205,15 +200,18 @@ class ImageBrowserPanel(QWidget):
         self.image_table.setIconSize(QSize(56, 56))
         header = self.image_table.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
-        header.setSectionResizeMode(4, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        self.image_table.setColumnHidden(7, True)
+        self.image_table.setColumnHidden(4, True)  # 保留完整 UID 用于选中与刷新
         layout.addWidget(self.image_table, stretch=1)
         return box
 
     def _build_right_detail_pane(self) -> QTabWidget:
         self.detail_tabs = QTabWidget()
-        self.detail_tabs.addTab(self._build_dicom_detail_tab(), "图像详情与 DICOM 标签")
-        self.detail_tabs.addTab(self._build_attempts_tab(), "发送尝试历史")
-        self.detail_tabs.addTab(self._build_audit_tab(), "操作日志 (FR-14)")
+        self.detail_tabs.addTab(self._build_dicom_detail_tab(), "影像预览")
+        self.detail_tabs.addTab(self._build_attempts_tab(), "发送记录")
+        self.detail_tabs.addTab(self._build_file_tab(), "DICOM 详情")
+        self.detail_tabs.addTab(self._build_audit_tab(), "操作日志")
         return self.detail_tabs
 
     def _build_dicom_detail_tab(self) -> QWidget:
@@ -221,9 +219,9 @@ class ImageBrowserPanel(QWidget):
         layout = QVBoxLayout(panel)
         layout.setSpacing(8)
 
-        preview_row = QHBoxLayout()
+        preview_row = QVBoxLayout()
         self.preview_label = QLabel("未选择图像")
-        self.preview_label.setFixedSize(160, 160)
+        self.preview_label.setMinimumHeight(180)
         self.preview_label.setAlignment(Qt.AlignCenter)
         self.preview_label.setStyleSheet(
             "background-color: #0F172A; color: #CBD5E1; border-radius: 6px;"
@@ -237,17 +235,29 @@ class ImageBrowserPanel(QWidget):
         self.detail_file_size_label = QLabel("-")
         self.detail_adjust_label = QLabel("-")
         meta_form.addRow("文件状态：", self.detail_file_status_label)
-        meta_form.addRow("文件大小：", self.detail_file_size_label)
         meta_form.addRow("采图参数：", self.detail_adjust_label)
-        meta_form.addRow("本地路径：", self.detail_file_path_label)
+        self.preview_patient = QLabel()
+        self.preview_patient.setTextFormat(Qt.PlainText)
+        self.preview_patient.setWordWrap(True)
+        meta_form.insertRow(0, "影像归属：", self.preview_patient)
 
-        preview_row.addWidget(self.preview_label)
+        preview_row.addWidget(self.preview_label, stretch=3)
         preview_row.addLayout(meta_form, stretch=1)
         layout.addLayout(preview_row)
 
+        return panel
+
+    def _build_file_tab(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        form = QFormLayout()
+        form.addRow("文件大小：", self.detail_file_size_label)
+        form.addRow("本地路径：", self.detail_file_path_label)
+        layout.addLayout(form)
         self.locate_file_btn = QPushButton("在文件管理器中定位 DICOM 文件")
         self.locate_file_btn.setEnabled(False)
         layout.addWidget(self.locate_file_btn)
+        layout.addWidget(self.check_consistency_btn)
 
         self.dicom_tag_table = QTableWidget(0, 2)
         self.dicom_tag_table.setHorizontalHeaderLabels(["DICOM 关键属性", "文件读回值"])
@@ -270,6 +280,7 @@ class ImageBrowserPanel(QWidget):
         self.attempt_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.attempt_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.Stretch)
         layout.addWidget(self.attempt_table)
+        layout.addWidget(self.export_csv_btn)
         return panel
 
     def _build_audit_tab(self) -> QWidget:
@@ -303,6 +314,7 @@ class ImageBrowserPanel(QWidget):
 
     def _show_feedback(self, message: str, level: str = "info") -> None:
         self.feedback_label.setText(message)
+        self.feedback_label.show()
         if level == "success":
             self.feedback_label.setStyleSheet(FEEDBACK_SUCCESS)
         elif level == "error":
@@ -318,8 +330,7 @@ class ImageBrowserPanel(QWidget):
     def refresh_stats(self) -> None:
         s = self._service.get_database_stats()
         self.stats_label.setText(
-            f"患者: {s.total_patients}  |  检查: {s.total_exams}  |  "
-            f"已存图像: {s.total_images}  |  已发送(sent=1): {s.sent_images}  |  "
+            f"已存图像: {s.total_images}  |  已发送: {s.sent_images}  |  "
             f"未发送: {s.unsent_images}  |  发送失败: {s.failed_images}  |  "
             f"文件缺失: {s.missing_files}"
         )
@@ -397,15 +408,19 @@ class ImageBrowserPanel(QWidget):
                 thumb_item.setForeground(QColor("#64748B"))
             self.image_table.setItem(idx, 0, thumb_item)
 
-            self.image_table.setItem(idx, 1, QTableWidgetItem(img.captured_at))
+            self.image_table.setItem(idx, 1, QTableWidgetItem(img.captured_at.replace("T", " ")))
             self.image_table.setItem(
                 idx, 2, QTableWidgetItem(f"{row_data.patient_name} ({img.patient_id})")
             )
             self.image_table.setItem(idx, 3, QTableWidgetItem(img.exam_id))
             self.image_table.setItem(idx, 4, QTableWidgetItem(img.sop_instance_uid))
 
-            status_item = QTableWidgetItem(_STATUS_LABELS.get(img.status, img.status.value))
-            if img.status in (ImageStatus.FILE_MISSING, ImageStatus.SEND_FAILED):
+            status_item = QTableWidgetItem(
+                "等待自动重试" if row_data.retry_pending else _STATUS_LABELS.get(img.status, img.status.value)
+            )
+            if row_data.retry_pending:
+                status_item.setForeground(QColor("#B45309"))
+            elif img.status in (ImageStatus.FILE_MISSING, ImageStatus.SEND_FAILED):
                 status_item.setForeground(QColor("#B91C1C"))
             elif img.status == ImageStatus.UNKNOWN:
                 status_item.setForeground(QColor("#B45309"))
@@ -413,7 +428,7 @@ class ImageBrowserPanel(QWidget):
                 status_item.setForeground(QColor("#166534"))
             self.image_table.setItem(idx, 5, status_item)
 
-            self.image_table.setItem(idx, 6, QTableWidgetItem("是" if img.sent else "否"))
+            self.image_table.setItem(idx, 6, QTableWidgetItem(str(img.instance_number)))
             self.image_table.setItem(idx, 7, QTableWidgetItem(str(row_data.attempt_count)))
 
         self.image_table.blockSignals(False)
@@ -482,6 +497,7 @@ class ImageBrowserPanel(QWidget):
     def _clear_detail_view(self) -> None:
         self._selected_file_path = ""
         self.preview_label.setPixmap(QPixmap())
+        self.preview_patient.clear()
         self.preview_label.setText("未选择图像")
         self.detail_file_status_label.setText("-")
         self.detail_file_size_label.setText("-")
@@ -493,11 +509,14 @@ class ImageBrowserPanel(QWidget):
 
     def _render_detail(self, detail: ImageDetail) -> None:
         img = detail.index_row.image
+        self.preview_patient.setText(
+            f"{detail.index_row.patient_name}（{img.patient_id}）　{img.exam_id}"
+        )
         self._selected_file_path = img.file_path
 
         frame = self._service.get_thumbnail(img.file_path) if detail.file_readable else None
         if frame is not None:
-            self.preview_label.setPixmap(_thumbnail_to_pixmap(frame, 156))
+            self.preview_label.setPixmap(_thumbnail_to_pixmap(frame, 180))
         else:
             self.preview_label.setPixmap(QPixmap())
             self.preview_label.setText("文件缺失\n无法预览" if not detail.file_readable else "像素无法解码")
@@ -524,7 +543,9 @@ class ImageBrowserPanel(QWidget):
             self.dicom_tag_table.setRowCount(len(items))
             for i, (k, v) in enumerate(items):
                 self.dicom_tag_table.setItem(i, 0, QTableWidgetItem(k))
-                self.dicom_tag_table.setItem(i, 1, QTableWidgetItem(v))
+                value = QTableWidgetItem(v)
+                value.setToolTip(v)
+                self.dicom_tag_table.setItem(i, 1, value)
         else:
             self.dicom_tag_table.setRowCount(1)
             self.dicom_tag_table.setItem(0, 0, QTableWidgetItem("状态"))
@@ -532,7 +553,7 @@ class ImageBrowserPanel(QWidget):
                 0, 1, QTableWidgetItem(detail.dicom_parse_error or "无可解析标签")
             )
 
-        # 渲染发送尝试历史
+        # 渲染发送记录
         self.attempt_table.setRowCount(len(detail.transfer_attempts))
         for i, a in enumerate(detail.transfer_attempts):
             self.attempt_table.setItem(i, 0, QTableWidgetItem(str(a.attempt_id or "-")))

@@ -11,6 +11,7 @@ import socket
 import struct
 import sys
 import tempfile
+import threading
 import unittest
 import zlib
 from pathlib import Path
@@ -216,6 +217,188 @@ class Task3TransferTestCase(unittest.TestCase):
         svc.save_config(host="127.0.0.1", port=port, calling_ae_title="ENDO_SCU", called_ae_title="MOCK_PACS")
 
     # ---------- 服务层 ----------
+
+    def test_schedule_persists_and_ignores_old_and_manually_sent_images(self):
+        scu = _FakeScu()
+        svc = self._service(scu)
+        self._configure(svc, 11112)
+        old, _ = self._seed_image()
+        self.assertIsNone(svc.schedule())
+        config_id = svc.get_config().config_id
+        svc.set_schedule(config_id, 30)
+        manual, _ = self._seed_image()
+        queued, _ = self._seed_image()
+        svc.send_image(manual.sop_instance_uid)
+        svc.set_schedule(config_id, 5)
+        reopened = create_app_context(db_path=self.root / "transfer.db", dicom_dir=self.dicom_dir)
+        self.assertEqual(reopened.transfer_service.schedule(), (config_id, 5))
+        tab = TransferTab(self._service(scu), reopened.session)
+        try:
+            self.assertEqual(tab.schedule_timer.interval(), 5000)
+            self.assertTrue(tab.schedule_timer.isActive())
+            for _ in range(2):
+                tab.schedule_timer.timeout.emit()
+                tab.wait_for_idle()
+            self.assertEqual(scu.store_calls, [manual.sop_instance_uid, queued.sop_instance_uid])
+            self.assertFalse(self.ctx.images.get(old.sop_instance_uid).sent)
+        finally:
+            tab.schedule_timer.stop()
+            tab.close()
+
+    def test_disable_and_change_receiver_cancel_pending_without_deleting_files(self):
+        scu = _FakeScu()
+        svc = self._service(scu)
+        self._configure(svc, 11112)
+        cid = svc.get_config().config_id
+        svc.set_schedule(cid, 30)
+        first, _ = self._seed_image()
+        svc.set_schedule(cid, 0)
+        svc.set_schedule(cid, 30)
+        self.assertEqual(self.ctx.transfer_configs.scheduled_uids(cid), [])
+        second, _ = self._seed_image()
+        self._configure(svc, 11113)
+        self.assertIsNone(svc.schedule())
+        with self.assertRaises(ValueError):
+            svc.set_schedule(cid, 5)
+        svc.set_schedule(svc.get_config().config_id, 30)
+        for config_id in [cid, svc.get_config().config_id]:
+            svc.send_scheduled(config_id, lambda *_: None, lambda: False)
+        self.assertEqual(scu.store_calls, [])
+        for img in [first, second]:
+            self.assertTrue(Path(img.file_path).exists())
+            self.assertFalse(self.ctx.images.get(img.sop_instance_uid).sent)
+
+    def test_network_retry_after_restart_to_same_pacs(self):
+        port = _free_port()
+        svc = self.ctx.transfer_service
+        self._configure(svc, port)
+        cid = svc.get_config().config_id
+        svc.set_schedule(cid, 30)
+        first, _ = self._seed_image()
+        second, _ = self._seed_image()
+        uid = first.sop_instance_uid
+        tab = TransferTab(svc, self.ctx.session)
+        try:
+            tab.show()
+            tab.schedule_timer.timeout.emit()
+            tab.wait_for_idle()
+            self.assertIn("下轮自动重试", tab.feedback_label.text())
+            self.assertIn("等待自动重试", [
+                tab.image_table.item(i, 5).text() for i in range(tab.image_table.rowCount())
+            ])
+            self.assertFalse(self.ctx.images.get(uid).sent)
+            self.assertEqual(len(svc.list_attempts(uid)), 1)
+            self.assertEqual(svc.list_attempts(second.sop_instance_uid), [])
+        finally:
+            tab.schedule_timer.stop()
+            tab.close()
+
+        reopened = create_app_context(db_path=self.root / "transfer.db", dicom_dir=self.dicom_dir)
+        self.assertEqual(reopened.transfer_configs.scheduled_uids(cid), [uid, second.sop_instance_uid])
+        out = self.root / "recovered_pacs"
+        self.servers.append(start_mock_pacs(port=port, out_dir=out, block=False))
+        tab = TransferTab(reopened.transfer_service, reopened.session)
+        try:
+            for _ in range(2):
+                tab.schedule_timer.timeout.emit()
+                tab.wait_for_idle()
+            self.assertEqual([a.result for a in svc.list_attempts(uid)],
+                             [TransferResult.FAILED, TransferResult.SUCCESS])
+            self.assertEqual(len(svc.list_attempts(second.sop_instance_uid)), 1)
+            self.assertEqual(reopened.transfer_configs.scheduled_uids(cid), [])
+            received = {str(pydicom.dcmread(path).SOPInstanceUID) for path in out.rglob("*.dcm")}
+            self.assertEqual(received, {uid, second.sop_instance_uid})
+        finally:
+            tab.schedule_timer.stop()
+            tab.close()
+
+    def test_network_retry_once_per_tick_and_cancel_on_target_change(self):
+        scu = _FakeScu()
+        svc = self._service(scu)
+        self._configure(svc, 11112)
+        cid = svc.get_config().config_id
+        svc.set_schedule(cid, 30)
+        img, _ = self._seed_image()
+        uid = img.sop_instance_uid
+        scu.outcomes[uid] = TransferOutcome(
+            result=TransferResult.FAILED, failure_stage="association_interrupted"
+        )
+        for n in range(1, 4):
+            result = svc.send_scheduled(cid, lambda *_: None, lambda: False)
+            self.assertTrue(result.results[0].retry_pending)
+            self.assertEqual(len(scu.store_calls), n)
+        self._configure(svc, 11113)
+        new_id = svc.get_config().config_id
+        svc.set_schedule(new_id, 30)
+        self.assertEqual(self.ctx.transfer_configs.scheduled_uids(new_id), [])
+        self.assertEqual(self.ctx.transfer_configs.scheduled_uids(cid), [])
+        self.assertFalse(svc.list_images()[0].retry_pending)
+
+    def test_no_auto_retry_for_rejection_missing_receipt_or_manual_history(self):
+        scu = _FakeScu()
+        svc = self._service(scu)
+        self._configure(svc, 11112)
+        cid = svc.get_config().config_id
+        old, _ = self._seed_image()
+        svc.set_schedule(cid, 30)
+        scu.outcomes[old.sop_instance_uid] = TransferOutcome(
+            result=TransferResult.FAILED, failure_stage="connect"
+        )
+        svc.send_image(old.sop_instance_uid)
+        for stage in ("association", "presentation_context", "response", "c_store", "file_check"):
+            img, _ = self._seed_image()
+            scu.outcomes[img.sop_instance_uid] = TransferOutcome(
+                result=TransferResult.UNKNOWN if stage == "c_store" else TransferResult.FAILED,
+                failure_stage=stage,
+            )
+        for _ in range(2):
+            svc.send_scheduled(cid, lambda *_: None, lambda: False)
+        self.assertEqual(len(scu.store_calls), 6)
+        self.assertEqual(self.ctx.transfer_configs.scheduled_uids(cid), [])
+
+    def test_background_transfer_does_not_block_capture_or_repeat_failures(self):
+        entered, release = threading.Event(), threading.Event()
+
+        class SlowScu(_FakeScu):
+            def c_store(self, config, dicom_file_path, *, timeout=30):
+                entered.set()
+                release.wait(5)
+                return super().c_store(config, dicom_file_path)
+
+        scu = SlowScu()
+        svc = self._service(scu)
+        self._configure(svc, 11112)
+        svc.set_schedule(svc.get_config().config_id, 30)
+        tab = TransferTab(svc, self.ctx.session)
+        first, _ = self._seed_image()
+        scu.outcomes[first.sop_instance_uid] = TransferOutcome(
+            result=TransferResult.UNKNOWN, message="未收到响应"
+        )
+        try:
+            tab.schedule_timer.timeout.emit()
+            self.assertTrue(entered.wait(2))
+            worker = tab._worker
+            tab.schedule_timer.timeout.emit()
+            tab.send_images([first.sop_instance_uid])
+            self.assertIs(tab._worker, worker)
+            second, _ = self._seed_image()
+            self._app.processEvents()
+            self.assertTrue(tab.is_busy)
+            release.set()
+            tab.wait_for_idle()
+            self.assertFalse(self.ctx.images.get(second.sop_instance_uid).sent)
+            scu.outcomes[second.sop_instance_uid] = RuntimeError("网络中断")
+            for _ in range(2):
+                tab.schedule_timer.timeout.emit()
+                tab.wait_for_idle()
+            self.assertEqual(scu.store_calls, [first.sop_instance_uid, second.sop_instance_uid])
+            self.assertEqual(self.ctx.images.get(first.sop_instance_uid).status, ImageStatus.UNKNOWN)
+            self.assertEqual(self.ctx.images.get(second.sop_instance_uid).status, ImageStatus.SEND_FAILED)
+        finally:
+            release.set()
+            tab.schedule_timer.stop()
+            tab.wait_for_idle()
+            tab.close()
 
     def test_config_validation_and_unconfigured_send_is_blocked(self) -> None:
         scu = _FakeScu()
@@ -445,6 +628,9 @@ class Task3TransferTestCase(unittest.TestCase):
             self.assertIn("尚未配置接收端", tab.feedback_label.text())
             self.assertFalse(tab.is_busy)
 
+            self.assertTrue(tab.host_input.parentWidget().isHidden())
+            tab.settings_btn.click()
+            self.assertFalse(tab.host_input.parentWidget().isHidden())
             tab.host_input.setText("127.0.0.1")
             tab.port_input.setText("")
             tab.called_ae_input.setText("MOCK_PACS")

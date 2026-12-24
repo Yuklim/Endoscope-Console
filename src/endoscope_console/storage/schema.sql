@@ -96,3 +96,28 @@ CREATE TABLE IF NOT EXISTS audit_logs (
 
 CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at
     ON audit_logs (created_at DESC);
+
+-- 仅已启用的接收端有计划。与图像写入同一事务，历史记录不补入队列。
+CREATE TABLE IF NOT EXISTS auto_transfer_schedule (
+    config_id INTEGER PRIMARY KEY REFERENCES transfer_configs(config_id) ON DELETE CASCADE,
+    interval_seconds INTEGER NOT NULL CHECK(interval_seconds BETWEEN 5 AND 3600)
+);
+
+CREATE TABLE IF NOT EXISTS auto_transfer_queue (
+    sop_instance_uid TEXT PRIMARY KEY REFERENCES images(sop_instance_uid) ON DELETE CASCADE,
+    config_id INTEGER NOT NULL REFERENCES auto_transfer_schedule(config_id) ON DELETE CASCADE
+);
+
+CREATE TRIGGER IF NOT EXISTS queue_new_image AFTER INSERT ON images
+WHEN NEW.status = 'SAVED' AND NEW.sent = 0
+BEGIN
+    INSERT INTO auto_transfer_queue(sop_instance_uid, config_id)
+    SELECT NEW.sop_instance_uid, s.config_id FROM auto_transfer_schedule s
+    JOIN transfer_configs c USING(config_id) WHERE c.is_active = 1;
+END;
+
+-- 手动发送也会消费同一队列项。仅定时任务在确认连接失败、影像未发出时重新入队。
+CREATE TRIGGER IF NOT EXISTS dequeue_attempt AFTER INSERT ON transfer_attempts
+BEGIN
+    DELETE FROM auto_transfer_queue WHERE sop_instance_uid = NEW.sop_instance_uid;
+END;

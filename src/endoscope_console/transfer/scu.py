@@ -64,20 +64,20 @@ class _AssociationProbe:
 
     def failure(self, config: TransferConfig) -> tuple[str, str]:
         """返回 (失败阶段, 提示)。"""
-        if not self.connected:
-            return (
-                "connect",
-                f"无法连接到 {config.host}:{config.port}：对端程序未运行、主机或端口填错，或被防火墙拦截",
-            )
         if self.reject_reason:
             return (
                 "association",
                 f"对端拒绝建立关联（{self.reject_reason}）：请核对 Called AE Title（{config.called_ae_title}），"
                 f"并确认本机 AE（{config.calling_ae_title}）和 IP 已在对端登记",
             )
+        if not self.connected:
+            return (
+                "connect",
+                f"无法连接到 {config.host}:{config.port}：对端程序未运行、主机或端口填错，或被防火墙拦截",
+            )
         return (
-            "association",
-            f"与 {config.target_summary} 建立 Association 失败（请检查主机、端口与 AE Title）",
+            "association_interrupted",
+            f"与 {config.target_summary} 建立关联时连接中断或超时，未发送影像",
         )
 
 

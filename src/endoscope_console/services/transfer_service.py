@@ -50,6 +50,7 @@ class SendResult:
     attempt_id: int | None = None
     can_fallback_secondary_capture: bool = False
     fallback_sop_instance_uid: str = ""
+    retry_pending: bool = False
 
     @property
     def accepted(self) -> bool:
@@ -172,6 +173,43 @@ class TransferService:
             summary=f"保存接收端配置：{saved.target_summary}，Calling AE={saved.calling_ae_title}",
         )
         return saved
+
+    def schedule(self) -> tuple[int, int] | None:
+        return self._configs.schedule()
+
+    def set_schedule(self, config_id: int, seconds: int) -> None:
+        if seconds != 0 and not 5 <= seconds <= 3600:
+            raise ValueError("定时间隔应为 5 至 3600 秒")
+        self._configs.set_schedule(config_id, seconds)
+        self._audits.record(
+            action="AUTO_TRANSFER", target_type="TransferConfig",
+            target_id=str(config_id), result="SUCCESS",
+            summary=f"每 {seconds} 秒发送新影像" if seconds else "关闭定时发送",
+        )
+
+    def send_scheduled(self, config_id: int, progress, should_stop) -> BatchSummary:
+        uids = self._configs.scheduled_uids(config_id)
+        results = []
+        for index, uid in enumerate(uids, 1):
+            if should_stop():
+                return BatchSummary(results, cancelled=True)
+            image, config, blocked = self._precheck(uid, allow_resend=False)
+            if blocked:
+                result = blocked
+            else:
+                assert image is not None and config is not None
+                if config.config_id != config_id:
+                    break
+                result = self._do_send(
+                    image, config, file_path=image.file_path, sop_class_uid=image.sop_class_uid,
+                    transfer_syntax_uid=image.transfer_syntax_uid, scheduled=True,
+                )
+            results.append(result)
+            progress(index, len(uids), result)
+            if result.retry_pending:
+                # 同一接收端不可达，剩余队列下轮继续，避免每张都等待超时。
+                break
+        return BatchSummary(results)
 
     def test_connection(self) -> EchoOutcome:
         config = self.get_config()
@@ -384,6 +422,7 @@ class TransferService:
         transfer_syntax_uid: str,
         note: str = "",
         fallback_uid: str = "",
+        scheduled: bool = False,
     ) -> SendResult:
         uid = image.sop_instance_uid
         attempt = self._attempts.create(
@@ -396,8 +435,11 @@ class TransferService:
                 sop_class_uid=sop_class_uid,
                 transfer_syntax_uid=transfer_syntax_uid,
                 config_id=config.config_id,
-            )
+            ),
+            scheduled=scheduled,
         )
+        if attempt is None:
+            return SendResult(uid, None, "已取消或已处理，未重复发送", failure_stage="queue")
         assert attempt.attempt_id is not None
         self._images.update_status(uid, ImageStatus.SENDING)
 
@@ -411,13 +453,19 @@ class TransferService:
             )
 
         message = f"{note}{outcome.message}" if note else outcome.message
-        self._attempts.finish(
+        retry_connection = (
+            scheduled and outcome.result == TransferResult.FAILED
+            and outcome.failure_stage in {"connect", "association_interrupted"}
+            and not outcome.dicom_status
+        )
+        retry_pending = self._attempts.finish(
             attempt.attempt_id,
             result=outcome.result,
             dicom_status=outcome.dicom_status,
             failure_stage=outcome.failure_stage,
             transfer_syntax_uid=outcome.negotiated_transfer_syntax or transfer_syntax_uid,
             message=message,
+            retry_connection=retry_connection,
         )
 
         if outcome.is_protocol_accepted:
@@ -427,7 +475,7 @@ class TransferService:
             self._images.update_status(uid, ImageStatus.SENT)
         elif outcome.result == TransferResult.UNKNOWN:
             self._images.update_status(uid, ImageStatus.UNKNOWN)
-        else:
+        elif not retry_connection:
             self._images.update_status(uid, ImageStatus.SEND_FAILED)
 
         self._audits.record(
@@ -436,8 +484,9 @@ class TransferService:
             target_id=uid,
             result=outcome.result.value,
             summary=(
-                f"→ {config.target_summary}，状态 {outcome.dicom_status or '无'}"
+                ("定时发送 " if scheduled else "") + f"→ {config.target_summary}，状态 {outcome.dicom_status or '无'}"
                 + (f"，失败阶段 {outcome.failure_stage}" if outcome.failure_stage else "")
+                + ("，下轮自动重试" if retry_pending else "")
                 + ("，Secondary Capture 降级" if fallback_uid else "")
             ),
         )
@@ -451,6 +500,7 @@ class TransferService:
             # 已经是降级发送的就不再提示降级
             can_fallback_secondary_capture=outcome.can_fallback_secondary_capture and not fallback_uid,
             fallback_sop_instance_uid=fallback_uid,
+            retry_pending=retry_pending,
         )
 
     # ---------- 降级重编码的像素来源 ----------
